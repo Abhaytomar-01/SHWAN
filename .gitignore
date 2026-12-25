@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Virtual environments
+.venv/
+venv/
+
+# macOS
+.DS_Store
+
+# Personal memory databases and backups
+memory/*.db
+memory/*.sqlite
+memory/*.sqlite3
+
+# Secrets and environment variables
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+
+# Temporary and backup files
+*.backup
+*.bak
+*_before_*.py
+
+# SQLite auxiliary files
+memory/*.db-*
+memory/*.sqlite-*
+memory/*.sqlite3-*
+
+# Key and certificate files
+*.key
+*.pem
+*.secret

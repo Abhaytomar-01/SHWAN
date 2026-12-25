@@ -1,0 +1,1580 @@
+
+import json
+import time
+import urllib.request
+import urllib.error
+import math
+import re
+
+from memory.database import (
+    connect_db,
+    create_tables,
+    save_memory,
+    get_memories,
+    get_structured_memories,
+    update_memory_metadata,
+    delete_memory,
+    get_memories_without_embeddings,
+    update_memory_embedding,
+    update_memory_with_history,
+    get_memory_history
+)
+
+
+# =====================================
+# CONFIGURATION
+# =====================================
+
+CHAT_MODEL = "llama3.2:latest"
+EMBED_MODEL = "nomic-embed-text"
+
+OLLAMA_URL = "http://127.0.0.1:11434"
+
+SIMILARITY_THRESHOLD = 0.35
+
+ANSWER_MINIMUM_SIMILARITY = 0.75
+ANSWER_MARGIN_THRESHOLD = 0.05
+
+DUPLICATE_SIMILARITY_THRESHOLD = 0.88
+
+
+SYSTEM_PROMPT = """
+You are SHWAN, a personal AI assistant.
+
+You communicate naturally in English, Hindi and Hinglish.
+
+You should:
+- Be helpful, friendly and conversational.
+- Be accurate and honest.
+- Never invent personal information.
+- Never claim to remember something you were not given.
+- Explain when you do not know something.
+- Answer general questions naturally.
+"""
+
+
+# =====================================
+# OLLAMA CONNECTION
+# =====================================
+
+def ollama_request(endpoint, payload):
+
+    data = json.dumps(payload).encode("utf-8")
+
+    request = urllib.request.Request(
+        f"{OLLAMA_URL}{endpoint}",
+        data=data,
+        headers={"Content-Type": "application/json"}
+    )
+
+    try:
+
+        with urllib.request.urlopen(
+            request,
+            timeout=120
+        ) as response:
+
+            raw_response = response.read().decode("utf-8")
+
+            if not raw_response.strip():
+
+                raise RuntimeError(
+                    f"Ollama returned an empty response from {endpoint}"
+                )
+
+            try:
+
+                return json.loads(raw_response)
+
+            except json.JSONDecodeError as error:
+
+                raise RuntimeError(
+                    f"Invalid JSON received from {endpoint}. "
+                    f"Response: {raw_response[:500]}"
+                ) from error
+
+    except urllib.error.HTTPError as error:
+
+        error_body = error.read().decode(
+            "utf-8",
+            errors="replace"
+        )
+
+        raise RuntimeError(
+            f"Ollama HTTP error at {endpoint}: "
+            f"{error.code} - {error_body}"
+        ) from error
+
+
+# =====================================
+# EMBEDDING ENGINE
+# =====================================
+
+def generate_embedding(text, purpose="document"):
+
+    if purpose == "query":
+        formatted_text = f"search_query: {text}"
+
+    elif purpose == "document":
+        formatted_text = f"search_document: {text}"
+
+    else:
+        raise ValueError(
+            "Purpose must be 'document' or 'query'."
+        )
+
+    result = ollama_request(
+        "/api/embed",
+        {
+            "model": EMBED_MODEL,
+            "input": formatted_text
+        }
+    )
+
+    embeddings = result.get("embeddings")
+
+    if not embeddings or not embeddings[0]:
+
+        raise RuntimeError(
+            "Ollama returned no embedding."
+        )
+
+    return embeddings[0]
+
+
+def calculate_similarity(vector_a, vector_b):
+
+    if len(vector_a) != len(vector_b):
+        return 0
+
+    dot_product = sum(
+        a * b for a, b in zip(vector_a, vector_b)
+    )
+
+    magnitude_a = math.sqrt(
+        sum(a * a for a in vector_a)
+    )
+
+    magnitude_b = math.sqrt(
+        sum(b * b for b in vector_b)
+    )
+
+    if magnitude_a == 0 or magnitude_b == 0:
+        return 0
+
+    return dot_product / (
+        magnitude_a * magnitude_b
+    )
+
+
+# =====================================
+# STRUCTURED MEMORY CLASSIFICATION
+# =====================================
+
+def classify_memory(content):
+
+    lower_text = content.strip().lower()
+
+    rules = [
+
+        (
+            "identity",
+            [
+                r"^my name is\b",
+                r"^i am called\b",
+                r"^i'm called\b"
+            ]
+        ),
+
+        (
+            "learning",
+            [
+                r"^i am learning\b",
+                r"^i'm learning\b",
+                r"^i have been learning\b",
+                r"^i've been learning\b",
+                r"^i study\b",
+                r"^i am studying\b",
+                r"^i'm studying\b"
+            ]
+        ),
+
+        (
+            "preference",
+            [
+                r"^i like\b",
+                r"^i love\b",
+                r"^i prefer\b",
+                r"^i enjoy\b",
+                r"^my favourite\b",
+                r"^my favorite\b"
+            ]
+        ),
+
+        (
+            "goal",
+            [
+                r"^i want to\b",
+                r"^i wish to\b",
+                r"^my goal is\b",
+                r"^i plan to\b",
+                r"^i aim to\b",
+                r"^i hope to\b"
+            ]
+        ),
+
+        (
+            "experience",
+            [
+                r"^i completed\b",
+                r"^i have completed\b",
+                r"^i've completed\b",
+                r"^i finished\b",
+                r"^i built\b",
+                r"^i created\b",
+                r"^i developed\b",
+                r"^i made\b",
+                r"^i worked on\b"
+            ]
+        ),
+
+        (
+            "possession",
+            [
+                r"^i own\b",
+                r"^i have\b",
+                r"^i use\b",
+                r"^my laptop\b",
+                r"^my phone\b",
+                r"^my computer\b"
+            ]
+        ),
+
+        (
+            "activity",
+            [
+                r"^i am working\b",
+                r"^i'm working\b",
+                r"^i am playing\b",
+                r"^i'm playing\b",
+                r"^i play\b",
+                r"^i go to\b",
+                r"^i regularly\b"
+            ]
+        )
+
+    ]
+
+    for memory_type, patterns in rules:
+
+        if any(
+            re.search(pattern, lower_text)
+            for pattern in patterns
+        ):
+
+            return memory_type
+
+    return "general"
+
+
+def extract_memory_subject(content, memory_type):
+
+    text = content.strip()
+
+    extraction_rules = {
+
+        "identity": [
+            r"^my name is\s+",
+            r"^i am called\s+",
+            r"^i'm called\s+"
+        ],
+
+        "learning": [
+            r"^i am learning\s+",
+            r"^i'm learning\s+",
+            r"^i have been learning\s+",
+            r"^i've been learning\s+",
+            r"^i study\s+",
+            r"^i am studying\s+",
+            r"^i'm studying\s+"
+        ],
+
+        "preference": [
+            r"^i like\s+",
+            r"^i love\s+",
+            r"^i prefer\s+",
+            r"^i enjoy\s+",
+            r"^my favourite\s+",
+            r"^my favorite\s+"
+        ],
+
+        "goal": [
+            r"^i want to\s+",
+            r"^i wish to\s+",
+            r"^my goal is to\s+",
+            r"^my goal is\s+",
+            r"^i plan to\s+",
+            r"^i aim to\s+",
+            r"^i hope to\s+"
+        ],
+
+        "experience": [
+            r"^i have completed\s+",
+            r"^i've completed\s+",
+            r"^i completed\s+",
+            r"^i finished\s+",
+            r"^i built\s+",
+            r"^i created\s+",
+            r"^i developed\s+",
+            r"^i made\s+",
+            r"^i worked on\s+"
+        ],
+
+        "possession": [
+            r"^i own\s+",
+            r"^i have\s+",
+            r"^i use\s+"
+        ],
+
+        "activity": [
+            r"^i am working\s+",
+            r"^i'm working\s+",
+            r"^i am playing\s+",
+            r"^i'm playing\s+",
+            r"^i play\s+",
+            r"^i go to\s+",
+            r"^i regularly\s+"
+        ]
+
+    }
+
+    for pattern in extraction_rules.get(memory_type, []):
+
+        text, count = re.subn(
+            pattern,
+            "",
+            text,
+            count=1,
+            flags=re.IGNORECASE
+        )
+
+        if count:
+            break
+
+    text = text.strip(" .,!?:;")
+
+    if memory_type == "preference":
+
+        text = re.sub(
+            r"^programming language is\s+",
+            "",
+            text,
+            flags=re.IGNORECASE
+        )
+
+        text = re.sub(
+            r"^(?:game|movie|show|language|food) is\s+",
+            "",
+            text,
+            flags=re.IGNORECASE
+        )
+
+    return text if text else "Not identified"
+
+
+def get_memory_status(content, memory_type):
+
+    lower_text = content.lower()
+
+    if memory_type == "experience":
+
+        return "completed"
+
+    if memory_type in ("learning", "goal", "activity"):
+
+        past_patterns = [
+            r"\bi was\b",
+            r"\bi used to\b",
+            r"\bi stopped\b",
+            r"\bi no longer\b",
+            r"\bi completed\b",
+            r"\bi finished\b"
+        ]
+
+        if any(
+            re.search(pattern, lower_text)
+            for pattern in past_patterns
+        ):
+
+            return "past"
+
+        return "active"
+
+    if memory_type in (
+        "identity",
+        "preference",
+        "possession"
+    ):
+
+        return "current"
+
+    return "unknown"
+
+
+def structure_memory(content):
+
+    memory_type = classify_memory(content)
+
+    subject = extract_memory_subject(
+        content,
+        memory_type
+    )
+
+    status = get_memory_status(
+        content,
+        memory_type
+    )
+
+    return {
+
+        "type": memory_type,
+        "subject": subject,
+        "status": status
+
+    }
+
+
+# =====================================
+# PERSISTENT STRUCTURED MEMORY
+# =====================================
+
+def populate_missing_memory_metadata():
+
+    memories = get_structured_memories()
+
+    missing_count = 0
+
+    for memory in memories:
+
+        if all((
+            memory["memory_type"],
+            memory["subject"],
+            memory["status"]
+        )):
+            continue
+
+        structured = structure_memory(
+            memory["content"]
+        )
+
+        updated = update_memory_metadata(
+            memory["id"],
+            structured["type"],
+            structured["subject"],
+            structured["status"]
+        )
+
+        if updated:
+            missing_count += 1
+
+    return missing_count
+
+
+def prepare_memory_metadata(content):
+
+    structured = structure_memory(content)
+
+    return (
+        structured["type"],
+        structured["subject"],
+        structured["status"]
+    )
+
+
+# =====================================
+# MEMORY ENGINE
+# =====================================
+
+def initialize_memory():
+
+    connection = connect_db()
+
+    try:
+        create_tables(connection)
+
+    finally:
+        connection.close()
+
+    print("Checking existing memories...")
+
+    missing_memories = get_memories_without_embeddings()
+
+    if missing_memories:
+
+        print(
+            f"Generating embeddings for "
+            f"{len(missing_memories)} memories..."
+        )
+
+        for memory_id, content in missing_memories:
+
+            embedding = generate_embedding(
+                content,
+                purpose="document"
+            )
+
+            update_memory_embedding(
+                memory_id,
+                embedding
+            )
+
+            print(f"Memory {memory_id} processed.")
+
+    else:
+
+        print("All memories already have embeddings.")
+
+    print("\nChecking structured memory metadata...")
+
+    updated_count = populate_missing_memory_metadata()
+
+    print(
+        f"Structured metadata populated for "
+        f"{updated_count} memories."
+    )
+
+    print("Memory initialization complete.")
+
+
+def rebuild_all_memory_embeddings():
+
+    memories = get_memories()
+
+    if not memories:
+
+        print("No memories found.")
+        return
+
+    print(
+        f"Rebuilding embeddings for "
+        f"{len(memories)} memories..."
+    )
+
+    for memory in memories:
+
+        memory_id = memory[0]
+        content = memory[2]
+
+        embedding = generate_embedding(
+            content,
+            purpose="document"
+        )
+
+        update_memory_embedding(
+            memory_id,
+            embedding
+        )
+
+        print(f"Memory {memory_id} updated.")
+
+    print("All memory embeddings rebuilt successfully.")
+
+
+def retrieve_relevant_memories(
+    question,
+    limit=5,
+    threshold=SIMILARITY_THRESHOLD
+):
+
+    question_embedding = generate_embedding(
+        question,
+        purpose="query"
+    )
+
+    memories = get_memories()
+
+    scored_memories = []
+
+    for memory in memories:
+
+        memory_id, category, content, created_at, embedding_data = memory
+
+        if not embedding_data:
+            continue
+
+        try:
+
+            memory_embedding = json.loads(
+                embedding_data
+            )
+
+            if not isinstance(memory_embedding, list):
+                continue
+
+            if not all(
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                for value in memory_embedding
+            ):
+                continue
+
+            similarity = calculate_similarity(
+                question_embedding,
+                memory_embedding
+            )
+
+        except (
+            ValueError,
+            TypeError,
+            json.JSONDecodeError
+        ) as error:
+
+            print(
+                f"Warning: Could not process embedding "
+                f"for memory {memory_id}: {error}"
+            )
+
+            continue
+
+        scored_memories.append({
+
+            "id": memory_id,
+            "category": category,
+            "content": content,
+            "created_at": created_at,
+            "similarity": similarity
+
+        })
+
+    scored_memories.sort(
+        key=lambda item: item["similarity"],
+        reverse=True
+    )
+
+    return [
+        memory
+        for memory in scored_memories
+        if memory["similarity"] >= threshold
+    ][:limit]
+
+
+# =====================================
+# STRUCTURED MEMORY DISPLAY
+# =====================================
+
+def display_structured_memory():
+
+    memories = get_structured_memories()
+
+    if not memories:
+
+        print("No memories saved.")
+        return
+
+    print("\n========== STRUCTURED MEMORY ==========")
+
+    for memory in memories:
+
+        print("\n---------------------------------------")
+
+        print(f"ID: {memory['id']}")
+        print(f"Database category: {memory['category']}")
+        print(f"Type: {memory['memory_type']}")
+        print(f"Subject: {memory['subject']}")
+        print(f"Status: {memory['status']}")
+        print(f"Original content: {memory['content']}")
+        print(f"Created: {memory['created_at']}")
+
+    print("\n=======================================")
+    print("Metadata is stored persistently in the encrypted database.")
+
+
+# =====================================
+# MEMORY DISPLAY AND SEARCH
+# =====================================
+
+def display_memories():
+
+    memories = get_memories()
+
+    if not memories:
+
+        print("No memories saved.")
+        return
+
+    print("\n--- SHWAN MEMORY ---")
+
+    for memory in memories:
+
+        memory_id, category, content, created_at, embedding = memory
+
+        print(f"\nID: {memory_id}")
+        print(f"Category: {category}")
+        print(f"Content: {content}")
+        print(f"Created: {created_at}")
+
+    print("\n--------------------")
+
+
+def search_memory_command(query):
+
+    print("\nSearching personal memory...")
+
+    results = retrieve_relevant_memories(
+        query,
+        limit=12
+    )
+
+    if not results:
+
+        print("No semantically relevant memories found.")
+        return
+
+    print(
+        f"\nFound {len(results)} relevant memories:"
+    )
+
+    for memory in results:
+
+        print(f"\nID: {memory['id']}")
+        print(f"Category: {memory['category']}")
+        print(f"Content: {memory['content']}")
+
+        print(
+            f"Similarity: {memory['similarity']:.4f}"
+        )
+
+
+# =====================================
+# LOCAL MEMORY ANSWER ENGINE
+# =====================================
+
+def normalize_memory_content(content):
+
+    return " ".join(
+        content.strip().lower().split()
+    )
+
+
+def remove_duplicate_memories(memories):
+
+    unique_memories = []
+    seen = set()
+
+    for memory in memories:
+
+        normalized = normalize_memory_content(
+            memory["content"]
+        )
+
+        if normalized in seen:
+            continue
+
+        seen.add(normalized)
+        unique_memories.append(memory)
+
+    return unique_memories
+
+
+def convert_first_person_to_second_person(content):
+
+    text = content.strip()
+
+    replacements = [
+
+        (r"^My\b", "Your"),
+        (r"^I'm\b", "You're"),
+        (r"^I am\b", "You are"),
+        (r"^I've\b", "You've"),
+        (r"^I have\b", "You have"),
+        (r"^I use\b", "You use"),
+        (r"^I own\b", "You own"),
+        (r"^I like\b", "You like"),
+        (r"^I love\b", "You love"),
+        (r"^I prefer\b", "You prefer"),
+        (r"^I enjoy\b", "You enjoy"),
+        (r"^I\b", "You")
+
+    ]
+
+    for pattern, replacement in replacements:
+
+        updated_text, count = re.subn(
+            pattern,
+            replacement,
+            text,
+            count=1,
+            flags=re.IGNORECASE
+        )
+
+        if count:
+
+            text = updated_text
+            break
+
+    return text
+
+
+def generate_local_memory_answer(question):
+
+    memories = retrieve_relevant_memories(
+        question,
+        limit=12,
+        threshold=SIMILARITY_THRESHOLD
+    )
+
+    if not memories:
+
+        return {
+            "status": "not_found",
+            "answer": None
+        }
+
+    usable_memories = [
+
+        memory
+        for memory in memories
+
+        if memory["category"] in (
+            "personal",
+            "general"
+        )
+
+    ]
+
+    if not usable_memories:
+
+        return {
+            "status": "not_found",
+            "answer": None
+        }
+
+    unique_memories = remove_duplicate_memories(
+        usable_memories
+    )
+
+    if not unique_memories:
+
+        return {
+            "status": "not_found",
+            "answer": None
+        }
+
+    best_memory = unique_memories[0]
+
+    best_score = best_memory["similarity"]
+
+    if best_score < ANSWER_MINIMUM_SIMILARITY:
+
+        return {
+            "status": "uncertain",
+            "answer": None
+        }
+
+    if len(unique_memories) > 1:
+
+        second_score = unique_memories[1]["similarity"]
+
+        score_difference = (
+            best_score - second_score
+        )
+
+        if score_difference < ANSWER_MARGIN_THRESHOLD:
+
+            return {
+                "status": "ambiguous",
+                "answer": None
+            }
+
+    answer = convert_first_person_to_second_person(
+        best_memory["content"]
+    )
+
+    return {
+
+        "status": "success",
+        "answer": answer,
+        "memory_id": best_memory["id"],
+        "similarity": best_score
+
+    }
+
+
+# =====================================
+# DUPLICATE MEMORY DETECTION
+# =====================================
+
+def find_potential_duplicate_memories(
+    content,
+    new_embedding,
+    threshold=DUPLICATE_SIMILARITY_THRESHOLD
+):
+
+    normalized_content = normalize_memory_content(content)
+
+    memories = get_memories()
+
+    potential_duplicates = []
+
+    for memory in memories:
+
+        memory_id, category, existing_content, created_at, embedding_data = memory
+
+        normalized_existing = normalize_memory_content(
+            existing_content
+        )
+
+        if normalized_content == normalized_existing:
+
+            potential_duplicates.append({
+
+                "id": memory_id,
+                "category": category,
+                "content": existing_content,
+                "similarity": 1.0,
+                "exact": True
+
+            })
+
+            continue
+
+        if not embedding_data:
+            continue
+
+        try:
+
+            existing_embedding = json.loads(
+                embedding_data
+            )
+
+            if not isinstance(existing_embedding, list):
+                continue
+
+            if not all(
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                for value in existing_embedding
+            ):
+                continue
+
+            similarity = calculate_similarity(
+                new_embedding,
+                existing_embedding
+            )
+
+            if similarity >= threshold:
+
+                potential_duplicates.append({
+
+                    "id": memory_id,
+                    "category": category,
+                    "content": existing_content,
+                    "similarity": similarity,
+                    "exact": False
+
+                })
+
+        except (
+            ValueError,
+            TypeError,
+            json.JSONDecodeError
+        ):
+
+            continue
+
+    potential_duplicates.sort(
+        key=lambda item: item["similarity"],
+        reverse=True
+    )
+
+    return potential_duplicates[:5]
+
+
+# =====================================
+# MEMORY UPDATE AND HISTORY INTERFACE
+# =====================================
+
+def handle_memory_update(
+    new_content,
+    new_embedding,
+    duplicates
+):
+
+    if not duplicates:
+        return "save"
+
+    print("\nSHWAN: I found potentially related memories.")
+
+    for memory in duplicates:
+
+        print("\n----------------------------")
+        print(f"Memory ID: {memory['id']}")
+        print(f"Existing memory: {memory['content']}")
+
+        if memory["exact"]:
+
+            print("Match: Exact duplicate")
+
+        else:
+
+            print(
+                f"Similarity: {memory['similarity']:.4f}"
+            )
+
+    exact_matches = [
+        memory
+        for memory in duplicates
+        if memory["exact"]
+    ]
+
+    if exact_matches:
+
+        print(
+            "\nSHWAN: This exact memory is already saved."
+        )
+
+        print(
+            "No additional copy was created."
+        )
+
+        return "cancel"
+
+    print("\nWhat would you like to do?")
+    print("u <id>  Update an existing memory")
+    print("k       Keep both memories")
+    print("c       Cancel")
+
+    choice = input("\nYour choice: ").strip().lower()
+
+    if choice in ("k", "keep"):
+        return "save"
+
+    if choice in ("c", "cancel"):
+        return "cancel"
+
+    update_match = re.fullmatch(
+        r"u\s+(\d+)",
+        choice
+    )
+
+    if update_match:
+
+        selected_id = int(
+            update_match.group(1)
+        )
+
+        selected_memory = next(
+            (
+                memory
+                for memory in duplicates
+                if memory["id"] == selected_id
+            ),
+            None
+        )
+
+        if selected_memory is None:
+
+            print(
+                "SHWAN: That ID is not in the suggested memories."
+            )
+
+            return "cancel"
+
+        print("\nExisting memory:")
+        print(selected_memory["content"])
+
+        print("\nNew memory:")
+        print(new_content)
+
+        confirmation = input(
+            "\nConfirm this update? (y/n): "
+        ).strip().lower()
+
+        if confirmation not in ("y", "yes"):
+
+            print("SHWAN: Update cancelled.")
+
+            return "cancel"
+
+        memory_type, subject, status = prepare_memory_metadata(
+            new_content
+        )
+
+        updated = update_memory_with_history(
+            selected_id,
+            selected_memory["category"],
+            new_content,
+            new_embedding,
+            memory_type,
+            subject,
+            status
+        )
+
+        if updated:
+
+            print(
+                f"\nSHWAN: Memory {selected_id} updated."
+            )
+
+            print(
+                "The previous version and metadata were preserved in history."
+            )
+
+            return "updated"
+
+        print(
+            "SHWAN: Could not update that memory."
+        )
+
+        return "cancel"
+
+    print("SHWAN: Invalid choice. No memory was changed.")
+
+    return "cancel"
+
+
+def display_memory_history(memory_id):
+
+    history = get_memory_history(memory_id)
+
+    if not history:
+
+        print(
+            f"No update history found for memory {memory_id}."
+        )
+
+        return
+
+    print(
+        f"\n--- HISTORY FOR MEMORY {memory_id} ---"
+    )
+
+    for entry in history:
+
+        print("\n----------------------------")
+        print(f"History ID: {entry['history_id']}")
+        print(f"Changed: {entry['changed_at']}")
+
+        print(
+            f"Previous memory: {entry['old_content']}"
+        )
+
+        print(
+            f"Updated memory: {entry['new_content']}"
+        )
+
+        print(
+            f"Previous type: {entry['old_memory_type']}"
+        )
+
+        print(
+            f"Updated type: {entry['new_memory_type']}"
+        )
+
+        print(
+            f"Previous subject: {entry['old_subject']}"
+        )
+
+        print(
+            f"Updated subject: {entry['new_subject']}"
+        )
+
+        print(
+            f"Previous status: {entry['old_status']}"
+        )
+
+        print(
+            f"Updated status: {entry['new_status']}"
+        )
+
+    print("\n----------------------------")
+
+
+# =====================================
+# INTENT CLASSIFICATION
+# =====================================
+
+def is_personal_memory_question(question):
+
+    text = question.lower().strip()
+
+    personal_patterns = [
+
+        r"\bmy\b",
+        r"\bmine\b",
+        r"\bdo you remember\b",
+        r"\bwhat do you know about me\b",
+        r"\bwhat did i tell you\b",
+        r"\bwho am i\b",
+        r"\babout me\b",
+        r"\bwhat have i told you\b"
+
+    ]
+
+    return any(
+        re.search(pattern, text)
+        for pattern in personal_patterns
+    )
+
+
+# =====================================
+# INTELLIGENCE ENGINE
+# =====================================
+
+def ask_ai(messages):
+
+    start_time = time.time()
+
+    result = ollama_request(
+        "/api/chat",
+        {
+            "model": CHAT_MODEL,
+            "messages": messages,
+            "stream": False
+        }
+    )
+
+    elapsed = time.time() - start_time
+
+    message = result.get("message")
+
+    if not message or "content" not in message:
+
+        raise RuntimeError(
+            "Ollama chat response did not contain message content."
+        )
+
+    print(
+        f"\n[Response time: {elapsed:.2f}s]"
+    )
+
+    return message["content"]
+
+
+# =====================================
+# USER INTERFACE
+# =====================================
+
+def print_help():
+
+    print("""
+SHWAN COMMANDS
+
+remember: <information>  Save or update a memory
+/memory                  Display saved memories
+/structured              Display persistent structured memories
+/search <query>          Search memories semantically
+/history <id>            Display previous versions of a memory
+/delete <id>             Delete a memory
+/help                    Display commands
+/exit                    Exit SHWAN
+""")
+
+
+# =====================================
+# MAIN APPLICATION
+# =====================================
+
+def main():
+
+    print("\nInitializing SHWAN...")
+
+    try:
+
+        initialize_memory()
+
+    except Exception as error:
+
+        print(
+            f"Memory initialization failed: "
+            f"{type(error).__name__}: {error}"
+        )
+
+        return
+
+    messages = [
+
+        {
+            "role": "system",
+            "content": SYSTEM_PROMPT
+        }
+
+    ]
+
+    print("\nSHWAN is ready.")
+    print("Type /help to see available commands.\n")
+
+    while True:
+
+        try:
+
+            user_input = input("You: ").strip()
+
+            if not user_input:
+                continue
+
+            if user_input == "/exit":
+
+                print("SHWAN: Goodbye.")
+                break
+
+            elif user_input == "/help":
+
+                print_help()
+                continue
+
+            elif user_input == "/memory":
+
+                display_memories()
+                continue
+
+            elif user_input == "/structured":
+
+                display_structured_memory()
+                continue
+
+            elif user_input.startswith("/search "):
+
+                query = user_input[
+                    len("/search "):
+                ].strip()
+
+                if query:
+                    search_memory_command(query)
+
+                else:
+                    print(
+                        "SHWAN: Please enter a search query."
+                    )
+
+                continue
+
+            elif user_input.startswith("/history "):
+
+                try:
+
+                    memory_id = int(
+                        user_input[
+                            len("/history "):
+                        ].strip()
+                    )
+
+                    if memory_id <= 0:
+
+                        print(
+                            "SHWAN: Enter a positive memory ID."
+                        )
+
+                    else:
+
+                        display_memory_history(memory_id)
+
+                except ValueError:
+
+                    print(
+                        "SHWAN: Enter a valid memory ID."
+                    )
+
+                continue
+
+            elif user_input.startswith("/delete "):
+
+                try:
+
+                    memory_id = int(
+                        user_input[
+                            len("/delete "):
+                        ].strip()
+                    )
+
+                    if memory_id <= 0:
+
+                        print(
+                            "SHWAN: Enter a positive memory ID."
+                        )
+
+                    elif delete_memory(memory_id):
+
+                        print(
+                            "SHWAN: Memory deleted."
+                        )
+
+                    else:
+
+                        print(
+                            "SHWAN: Memory ID not found."
+                        )
+
+                except ValueError:
+
+                    print(
+                        "SHWAN: Enter a valid memory ID."
+                    )
+
+                continue
+
+            elif user_input.lower().startswith("remember:"):
+
+                content = user_input[
+                    len("remember:"):
+                ].strip()
+
+                if not content:
+
+                    print(
+                        "SHWAN: Please provide something to remember."
+                    )
+
+                    continue
+
+                try:
+
+                    embedding = generate_embedding(
+                        content,
+                        purpose="document"
+                    )
+
+                    duplicates = find_potential_duplicate_memories(
+                        content,
+                        embedding
+                    )
+
+                    action = handle_memory_update(
+                        content,
+                        embedding,
+                        duplicates
+                    )
+
+                    if action == "save":
+
+                        memory_type, subject, status = (
+                            prepare_memory_metadata(content)
+                        )
+
+                        save_memory(
+                            "general",
+                            content,
+                            embedding,
+                            memory_type,
+                            subject,
+                            status
+                        )
+
+                        print(
+                            "\nSHWAN: New memory saved successfully."
+                        )
+
+                        print(
+                            f"Type: {memory_type}"
+                        )
+
+                        print(
+                            f"Subject: {subject}"
+                        )
+
+                        print(
+                            f"Status: {status}"
+                        )
+
+                    elif action == "updated":
+
+                        print(
+                            "\nSHWAN: Memory update completed."
+                        )
+
+                    else:
+
+                        print(
+                            "\nSHWAN: No new memory was saved."
+                        )
+
+                except Exception as error:
+
+                    print(
+                        f"SHWAN: Could not process memory: "
+                        f"{type(error).__name__}: {error}"
+                    )
+
+                continue
+
+            # PERSONAL MEMORY ROUTING
+            if is_personal_memory_question(user_input):
+
+                memory_result = generate_local_memory_answer(
+                    user_input
+                )
+
+                if memory_result["status"] == "success":
+
+                    print(
+                        f"\nSHWAN: {memory_result['answer']}\n"
+                    )
+
+                    print(
+                        f"[Answered locally | "
+                        f"Similarity: "
+                        f"{memory_result['similarity']:.4f} | "
+                        f"Memory ID: "
+                        f"{memory_result['memory_id']}]\n"
+                    )
+
+                    continue
+
+                else:
+
+                    print(
+                        "\nSHWAN: I couldn't confidently find "
+                        "that information in my memory.\n"
+                    )
+
+                    continue
+
+            # GENERAL CONVERSATION
+            messages.append({
+
+                "role": "user",
+                "content": user_input
+
+            })
+
+            response = ask_ai(messages)
+
+            print(
+                f"\nSHWAN: {response}\n"
+            )
+
+            messages.append({
+
+                "role": "assistant",
+                "content": response
+
+            })
+
+        except KeyboardInterrupt:
+
+            print(
+                "\nSHWAN: Shutting down."
+            )
+
+            break
+
+        except urllib.error.URLError as error:
+
+            print(
+                f"SHWAN: Cannot connect to Ollama: {error}"
+            )
+
+        except Exception as error:
+
+            print(
+                f"SHWAN: An error occurred: "
+                f"{type(error).__name__}: {error}"
+            )
+
+
+# =====================================
+# APPLICATION ENTRY POINT
+# =====================================
+
+if __name__ == "__main__":
+    main()
