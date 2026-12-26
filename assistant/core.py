@@ -33,6 +33,6 @@ class SHWANCore:
     def recognize_intent(self, user_input: str):
         return self.intent_router.recognize(user_input)
 
-    def process_message(self, user_input: str, conversation=None):
+    def process_message(self, user_input: str, conversation=None, memories=None):
         """Run model-assisted reasoning after deterministic routes have had first refusal."""
-        return self.intelligence.process(user_input, conversation)
+        return self.intelligence.process(user_input, conversation, memories)

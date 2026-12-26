@@ -901,6 +901,22 @@ def generate_local_memory_answer(question):
     }
 
 
+def get_context_memories(question, limit=5):
+    """Relevant memory texts for the model. Chat still works if lookup fails."""
+
+    try:
+        memories = retrieve_relevant_memories(question, limit=limit)
+    except Exception as error:
+        print(f"[Memory lookup failed: {type(error).__name__}]")
+        return []
+
+    return [
+        memory["content"]
+        for memory in remove_duplicate_memories(memories)
+        if memory["category"] in ("personal", "general")
+    ]
+
+
 # =====================================
 # DUPLICATE MEMORY DETECTION
 # =====================================
@@ -1594,35 +1610,23 @@ def main():
                     continue
 
             # PERSONAL MEMORY ROUTING
+            # Answer directly only when confident; otherwise the model handles it.
             if is_personal_memory_question(user_input):
 
-                memory_result = generate_local_memory_answer(
-                    user_input
-                )
+                try:
+                    memory_result = generate_local_memory_answer(user_input)
+                except Exception as error:
+                    print(f"[Memory lookup failed: {type(error).__name__}]")
+                    memory_result = {"status": "not_found"}
 
                 if memory_result["status"] == "success":
 
-                    print(
-                        f"\\nSHWAN: {memory_result['answer']}\\n"
-                    )
-
+                    print(f"\nSHWAN: {memory_result['answer']}\n")
                     print(
                         f"[Answered locally | "
-                        f"Similarity: "
-                        f"{memory_result['similarity']:.4f} | "
-                        f"Memory ID: "
-                        f"{memory_result['memory_id']}]\\n"
+                        f"Similarity: {memory_result['similarity']:.4f} | "
+                        f"Memory ID: {memory_result['memory_id']}]\n"
                     )
-
-                    continue
-
-                else:
-
-                    print(
-                        "\\nSHWAN: I couldn't confidently find "
-                        "that information in my memory.\\n"
-                    )
-
                     continue
 
             # INTELLIGENCE ENGINE: plan, validate, authorize, execute, verify, respond.
@@ -1633,7 +1637,8 @@ def main():
 
             intelligence_result = core.process_message(
                 user_input,
-                messages
+                messages,
+                get_context_memories(user_input)
             )
             response = intelligence_result.message
 

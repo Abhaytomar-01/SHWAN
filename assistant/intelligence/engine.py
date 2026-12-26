@@ -32,14 +32,14 @@ class IntelligenceEngine:
         self.responses = ResponseGenerator(client)
         self.max_steps = max_steps
 
-    def process(self, user_input, conversation=None):
+    def process(self, user_input, conversation=None, memories=None):
         if not isinstance(user_input, str) or not user_input.strip():
             return IntelligenceResult(False, "Please provide a request.", "invalid_input")
         history = self.context.sanitize(conversation or [])
         if not history or history[-1].get("role") != "user" or history[-1].get("content") != user_input:
             history.append({"role": "user", "content": user_input[-4000:]})
         try:
-            plan = self.planner.plan(history)
+            plan = self.planner.plan(history, memories)
         except Exception as exc:
             return IntelligenceResult(False, f"I couldn't create a reliable task plan: {exc}", "planning_error")
 
