@@ -1,0 +1,38 @@
+"""Trusted application core: owns tools, permissions, and intelligence."""
+
+from tools.registry import ToolRegistry
+from tools.permissions import PermissionManager
+from tools.approval import ApprovalManager
+from tools.action_engine import ActionEngine
+from tools.builtin import register_builtin_tools
+from assistant.intent_router import IntentRouter
+from assistant.intelligence import IntelligenceEngine, OllamaClient
+
+
+class SHWANCore:
+    def __init__(self, ollama_client=None, chat_model="llama3.2:latest"):
+        self.registry = ToolRegistry()
+        self.permission_manager = PermissionManager()
+        self.approval_manager = ApprovalManager()
+        register_builtin_tools(self.registry)
+        self.action_engine = ActionEngine(
+            self.registry, self.permission_manager, self.approval_manager
+        )
+        self.intent_router = IntentRouter(self.registry)
+        self.ollama_client = ollama_client or OllamaClient(model=chat_model)
+        self.intelligence = IntelligenceEngine(
+            client=self.ollama_client,
+            registry=self.registry,
+            action_engine=self.action_engine,
+            permission_manager=self.permission_manager,
+        )
+
+    def execute_tool(self, tool_name: str, arguments: dict):
+        return self.action_engine.execute(tool_name, arguments)
+
+    def recognize_intent(self, user_input: str):
+        return self.intent_router.recognize(user_input)
+
+    def process_message(self, user_input: str, conversation=None):
+        """Run model-assisted reasoning after deterministic routes have had first refusal."""
+        return self.intelligence.process(user_input, conversation)

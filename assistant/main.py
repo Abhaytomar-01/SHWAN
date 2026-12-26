@@ -19,6 +19,7 @@ from memory.database import (
     update_memory_with_history,
     get_memory_history
 )
+from assistant.core import SHWANCore
 
 
 # =====================================
@@ -1261,6 +1262,7 @@ def print_help():
 SHWAN COMMANDS
 
 remember: <information>  Save or update a memory
+/time                    Get the current local date and time
 /memory                  Display saved memories
 /structured              Display persistent structured memories
 /search <query>          Search memories semantically
@@ -1279,6 +1281,7 @@ def main():
 
     print("\nInitializing SHWAN...")
 
+    # Initialize the memory system and SHWAN Core.
     try:
 
         initialize_memory()
@@ -1292,35 +1295,85 @@ def main():
 
         return
 
-    messages = [
+    try:
 
+        core = SHWANCore(chat_model=CHAT_MODEL)
+
+        print("SHWAN Core initialized.")
+
+    except Exception as error:
+
+        print(
+            f"SHWAN Core initialization failed: "
+            f"{type(error).__name__}: {error}"
+        )
+
+        return
+
+    messages = [
         {
             "role": "system",
             "content": SYSTEM_PROMPT
         }
-
     ]
 
     print("\nSHWAN is ready.")
-    print("Type /help to see available commands.\n")
+    print("Type /help to see available commands.\\n")
 
     while True:
 
         try:
 
             user_input = input("You: ").strip()
-
             if not user_input:
                 continue
 
+            # NATURAL-LANGUAGE EXIT
+            intent = core.recognize_intent(user_input)
+
+            if intent and intent.get("intent") == "exit":
+
+                print("\nSHWAN: Alright. Shutting down. Goodbye.\n")
+                break
+
             if user_input == "/exit":
 
+                print("SHWAN: Goodbye.")
+                break
                 print("SHWAN: Goodbye.")
                 break
 
             elif user_input == "/help":
 
                 print_help()
+                continue
+
+            elif user_input == "/time":
+
+                result = core.execute_tool(
+                    "get_time",
+                    {}
+                )
+
+                if result.success:
+
+                    data = result.data
+
+                    print(
+                        f"\\nSHWAN: The current local time is "
+                        f"{data['time']} ({data['timezone']})."
+                    )
+
+                    print(
+                        f"Date: {data['date']}\\n"
+                    )
+
+                else:
+
+                    print(
+                        f"\\nSHWAN: {result.message}\\n"
+                    )
+
                 continue
 
             elif user_input == "/memory":
@@ -1461,7 +1514,7 @@ def main():
                         )
 
                         print(
-                            "\nSHWAN: New memory saved successfully."
+                            "\\nSHWAN: New memory saved successfully."
                         )
 
                         print(
@@ -1479,13 +1532,13 @@ def main():
                     elif action == "updated":
 
                         print(
-                            "\nSHWAN: Memory update completed."
+                            "\\nSHWAN: Memory update completed."
                         )
 
                     else:
 
                         print(
-                            "\nSHWAN: No new memory was saved."
+                            "\\nSHWAN: No new memory was saved."
                         )
 
                 except Exception as error:
@@ -1496,6 +1549,49 @@ def main():
                     )
 
                 continue
+            # NATURAL-LANGUAGE TOOL ROUTING
+                      # NATURAL-LANGUAGE INTENT ROUTING
+            intent = core.recognize_intent(user_input)
+
+            if intent:
+
+                if intent.get("intent") == "exit":
+
+                    print(
+                        "\nSHWAN: Alright. Shutting down. Goodbye.\n"
+                    )
+
+                    break
+
+                elif intent.get("intent") == "tool":
+
+                    result = core.execute_tool(
+                        intent["tool_name"],
+                        intent["arguments"]
+                    )
+
+                    if result.success:
+
+                        data = result.data
+
+                        if intent["tool_name"] == "get_time":
+
+                            print(
+                                f"\nSHWAN: The current local time is "
+                                f"{data['time']} ({data['timezone']})."
+                            )
+
+                            print(
+                                f"Date: {data['date']}\n"
+                            )
+
+                    else:
+
+                        print(
+                            f"\nSHWAN: {result.message}\n"
+                        )
+
+                    continue
 
             # PERSONAL MEMORY ROUTING
             if is_personal_memory_question(user_input):
@@ -1507,7 +1603,7 @@ def main():
                 if memory_result["status"] == "success":
 
                     print(
-                        f"\nSHWAN: {memory_result['answer']}\n"
+                        f"\\nSHWAN: {memory_result['answer']}\\n"
                     )
 
                     print(
@@ -1515,7 +1611,7 @@ def main():
                         f"Similarity: "
                         f"{memory_result['similarity']:.4f} | "
                         f"Memory ID: "
-                        f"{memory_result['memory_id']}]\n"
+                        f"{memory_result['memory_id']}]\\n"
                     )
 
                     continue
@@ -1523,37 +1619,37 @@ def main():
                 else:
 
                     print(
-                        "\nSHWAN: I couldn't confidently find "
-                        "that information in my memory.\n"
+                        "\\nSHWAN: I couldn't confidently find "
+                        "that information in my memory.\\n"
                     )
 
                     continue
 
-            # GENERAL CONVERSATION
+            # INTELLIGENCE ENGINE: plan, validate, authorize, execute, verify, respond.
             messages.append({
-
                 "role": "user",
                 "content": user_input
-
             })
 
-            response = ask_ai(messages)
+            intelligence_result = core.process_message(
+                user_input,
+                messages
+            )
+            response = intelligence_result.message
 
             print(
                 f"\nSHWAN: {response}\n"
             )
 
             messages.append({
-
                 "role": "assistant",
                 "content": response
-
             })
 
         except KeyboardInterrupt:
 
             print(
-                "\nSHWAN: Shutting down."
+                "\\nSHWAN: Shutting down."
             )
 
             break
