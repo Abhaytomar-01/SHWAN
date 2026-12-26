@@ -37,3 +37,5 @@ memory/*.sqlite3-*
 *.key
 *.pem
 *.secret
+
+*.zip
