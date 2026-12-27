@@ -1,0 +1,3 @@
+-r requirements.txt
+sounddevice
+kokoro-mlx==0.1.4

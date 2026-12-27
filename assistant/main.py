@@ -21,6 +21,7 @@ from memory.database import (
     get_memory_history
 )
 from assistant.core import SHWANCore
+from assistant.voice import session as voice_session
 from assistant.intelligence.ollama_client import OllamaClient
 from memory.v2.capture import should_propose, propose_facts, is_saved, recall, replaced_by
 from memory.v2.control import (
@@ -1118,23 +1119,20 @@ def capture_memories(message):
 
 
 def answer_from_facts(question):
-    """Answer directly from stored attributes. Returns True if answered."""
+    """Return a reply built from stored attributes, or None."""
 
     try:
         matches = recall(question, current_records())
     except Exception as error:
         print(f"[Memory lookup failed: {type(error).__name__}]")
-        return False
+        return None
 
     if not matches:
-        return False
+        return None
 
-    print("\nSHWAN: Here is what you told me:")
+    facts = "; ".join(f"{r['attribute']}: {r['value']}" for r in matches)
 
-    for record in matches:
-        print(f"- {record['attribute']}: {record['value']} [memory {record['id']}]")
-
-    return True
+    return f"Here is what you told me. {facts}."
 
 
 # =====================================
@@ -1504,9 +1502,72 @@ remember: <information>  Save or update a memory
 /search <query>          Search memories semantically
 /history <id>            Display previous versions of a memory
 /delete <id>             Delete a memory
+/voice                   Talk to SHWAN (push-to-talk)
 /help                    Display commands
 /exit                    Exit SHWAN
 """)
+
+
+# =====================================
+# ONE MESSAGE, TYPED OR SPOKEN
+# =====================================
+
+def handle_message(core, messages, user_input):
+    """Run one request. Returns the reply text, or None if already handled.
+
+    Memory prompts and action approvals are asked on screen and typed.
+    """
+
+    intent = core.recognize_intent(user_input)
+
+    if intent and intent.get("intent") == "tool":
+
+        result = core.execute_tool(intent["tool_name"], intent["arguments"])
+
+        if not result.success:
+            return result.message
+
+        if intent["tool_name"] == "get_time":
+            data = result.data
+            return (
+                f"The current local time is {data['time']} "
+                f"({data['timezone']}). Date: {data['date']}."
+            )
+
+    if control_memories(user_input):
+        return None
+
+    # STRUCTURED MEMORY: exact recall, then approved capture.
+    reply = answer_from_facts(user_input)
+
+    if reply:
+        return reply
+
+    if capture_memories(user_input):
+        return None
+
+    # Answer directly only when confident; otherwise the model handles it.
+    if is_personal_memory_question(user_input):
+
+        try:
+            memory_result = generate_local_memory_answer(user_input)
+        except Exception as error:
+            print(f"[Memory lookup failed: {type(error).__name__}]")
+            memory_result = {"status": "not_found"}
+
+        if memory_result["status"] == "success":
+            return memory_result["answer"]
+
+    # INTELLIGENCE ENGINE: plan, validate, authorize, execute, verify, respond.
+    messages.append({"role": "user", "content": user_input})
+
+    reply = core.process_message(
+        user_input, messages, get_context_memories(user_input)
+    ).message
+
+    messages.append({"role": "assistant", "content": reply})
+
+    return reply
 
 
 # =====================================
@@ -1578,6 +1639,15 @@ def main():
                 break
                 print("SHWAN: Goodbye.")
                 break
+
+            elif user_input == "/voice":
+
+                voice_session.run(
+                    lambda text: handle_message(core, messages, text),
+                    lambda text: (core.recognize_intent(text) or {}).get("intent") == "exit"
+                )
+                print("Back to typing.")
+                continue
 
             elif user_input == "/help":
 
@@ -1785,101 +1855,16 @@ def main():
                     )
 
                 continue
-            # NATURAL-LANGUAGE TOOL ROUTING
-                      # NATURAL-LANGUAGE INTENT ROUTING
             intent = core.recognize_intent(user_input)
 
-            if intent:
+            if intent and intent.get("intent") == "exit":
+                print("\nSHWAN: Alright. Shutting down. Goodbye.\n")
+                break
 
-                if intent.get("intent") == "exit":
+            reply = handle_message(core, messages, user_input)
 
-                    print(
-                        "\nSHWAN: Alright. Shutting down. Goodbye.\n"
-                    )
-
-                    break
-
-                elif intent.get("intent") == "tool":
-
-                    result = core.execute_tool(
-                        intent["tool_name"],
-                        intent["arguments"]
-                    )
-
-                    if result.success:
-
-                        data = result.data
-
-                        if intent["tool_name"] == "get_time":
-
-                            print(
-                                f"\nSHWAN: The current local time is "
-                                f"{data['time']} ({data['timezone']})."
-                            )
-
-                            print(
-                                f"Date: {data['date']}\n"
-                            )
-
-                    else:
-
-                        print(
-                            f"\nSHWAN: {result.message}\n"
-                        )
-
-                    continue
-
-            if control_memories(user_input):
-                continue
-
-            # STRUCTURED MEMORY: exact recall, then approved capture.
-            if answer_from_facts(user_input):
-                continue
-
-            if capture_memories(user_input):
-                continue
-
-            # PERSONAL MEMORY ROUTING
-            # Answer directly only when confident; otherwise the model handles it.
-            if is_personal_memory_question(user_input):
-
-                try:
-                    memory_result = generate_local_memory_answer(user_input)
-                except Exception as error:
-                    print(f"[Memory lookup failed: {type(error).__name__}]")
-                    memory_result = {"status": "not_found"}
-
-                if memory_result["status"] == "success":
-
-                    print(f"\nSHWAN: {memory_result['answer']}\n")
-                    print(
-                        f"[Answered locally | "
-                        f"Similarity: {memory_result['similarity']:.4f} | "
-                        f"Memory ID: {memory_result['memory_id']}]\n"
-                    )
-                    continue
-
-            # INTELLIGENCE ENGINE: plan, validate, authorize, execute, verify, respond.
-            messages.append({
-                "role": "user",
-                "content": user_input
-            })
-
-            intelligence_result = core.process_message(
-                user_input,
-                messages,
-                get_context_memories(user_input)
-            )
-            response = intelligence_result.message
-
-            print(
-                f"\nSHWAN: {response}\n"
-            )
-
-            messages.append({
-                "role": "assistant",
-                "content": response
-            })
+            if reply:
+                print(f"\nSHWAN: {reply}\n")
 
         except KeyboardInterrupt:
 

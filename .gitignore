@@ -39,3 +39,5 @@ memory/*.sqlite3-*
 *.secret
 
 *.zip
+
+.venv-*/

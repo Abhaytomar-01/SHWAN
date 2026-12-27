@@ -1,0 +1,538 @@
+diff --git a/.gitignore b/.gitignore
+index 0fee0ce..20d8c23 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -39,3 +39,5 @@ memory/*.sqlite3-*
+ *.secret
+ 
+ *.zip
++
++.venv-*/
+diff --git a/README.md b/README.md
+index ad1f05f..16eee2d 100644
+--- a/README.md
++++ b/README.md
+@@ -89,3 +89,21 @@ python -m assistant.main
+ - Remember facts after you approve them; `forget that ...` deletes them.
+ - `I finished learning ...` moves a fact into the past.
+ - Open apps, search file names and set reminders on macOS, each with your approval.
++
++## Voice (push-to-talk)
++
++Use a Python 3.12 environment on an Apple Silicon Mac:
++
++```bash
++brew install python@3.12 whisper-cpp
++python3.12 -m venv .venv-voice
++source .venv-voice/bin/activate
++pip install -r requirements-voice.txt
++mkdir -p ~/.shwan/models
++curl -L -o ~/.shwan/models/ggml-small.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin
++python -m assistant.main
++```
++
++Type `/voice`, press Enter, speak, then press Enter again. Recordings are deleted
++after transcription. Memory and action approvals are typed.
++The voice model downloads from Hugging Face on first use.
+diff --git a/assistant/main.py b/assistant/main.py
+index bf0b09d..57210ab 100644
+--- a/assistant/main.py
++++ b/assistant/main.py
+@@ -21,6 +21,7 @@ from memory.database import (
+     get_memory_history
+ )
+ from assistant.core import SHWANCore
++from assistant.voice import session as voice_session
+ from assistant.intelligence.ollama_client import OllamaClient
+ from memory.v2.capture import should_propose, propose_facts, is_saved, recall, replaced_by
+ from memory.v2.control import (
+@@ -1118,23 +1119,20 @@ def capture_memories(message):
+ 
+ 
+ def answer_from_facts(question):
+-    """Answer directly from stored attributes. Returns True if answered."""
++    """Return a reply built from stored attributes, or None."""
+ 
+     try:
+         matches = recall(question, current_records())
+     except Exception as error:
+         print(f"[Memory lookup failed: {type(error).__name__}]")
+-        return False
++        return None
+ 
+     if not matches:
+-        return False
++        return None
+ 
+-    print("\nSHWAN: Here is what you told me:")
++    facts = "; ".join(f"{r['attribute']}: {r['value']}" for r in matches)
+ 
+-    for record in matches:
+-        print(f"- {record['attribute']}: {record['value']} [memory {record['id']}]")
+-
+-    return True
++    return f"Here is what you told me. {facts}."
+ 
+ 
+ # =====================================
+@@ -1504,11 +1502,74 @@ remember: <information>  Save or update a memory
+ /search <query>          Search memories semantically
+ /history <id>            Display previous versions of a memory
+ /delete <id>             Delete a memory
++/voice                   Talk to SHWAN (push-to-talk)
+ /help                    Display commands
+ /exit                    Exit SHWAN
+ """)
+ 
+ 
++# =====================================
++# ONE MESSAGE, TYPED OR SPOKEN
++# =====================================
++
++def handle_message(core, messages, user_input):
++    """Run one request. Returns the reply text, or None if already handled.
++
++    Memory prompts and action approvals are asked on screen and typed.
++    """
++
++    intent = core.recognize_intent(user_input)
++
++    if intent and intent.get("intent") == "tool":
++
++        result = core.execute_tool(intent["tool_name"], intent["arguments"])
++
++        if not result.success:
++            return result.message
++
++        if intent["tool_name"] == "get_time":
++            data = result.data
++            return (
++                f"The current local time is {data['time']} "
++                f"({data['timezone']}). Date: {data['date']}."
++            )
++
++    if control_memories(user_input):
++        return None
++
++    # STRUCTURED MEMORY: exact recall, then approved capture.
++    reply = answer_from_facts(user_input)
++
++    if reply:
++        return reply
++
++    if capture_memories(user_input):
++        return None
++
++    # Answer directly only when confident; otherwise the model handles it.
++    if is_personal_memory_question(user_input):
++
++        try:
++            memory_result = generate_local_memory_answer(user_input)
++        except Exception as error:
++            print(f"[Memory lookup failed: {type(error).__name__}]")
++            memory_result = {"status": "not_found"}
++
++        if memory_result["status"] == "success":
++            return memory_result["answer"]
++
++    # INTELLIGENCE ENGINE: plan, validate, authorize, execute, verify, respond.
++    messages.append({"role": "user", "content": user_input})
++
++    reply = core.process_message(
++        user_input, messages, get_context_memories(user_input)
++    ).message
++
++    messages.append({"role": "assistant", "content": reply})
++
++    return reply
++
++
+ # =====================================
+ # MAIN APPLICATION
+ # =====================================
+@@ -1579,6 +1640,15 @@ def main():
+                 print("SHWAN: Goodbye.")
+                 break
+ 
++            elif user_input == "/voice":
++
++                voice_session.run(
++                    lambda text: handle_message(core, messages, text),
++                    lambda text: (core.recognize_intent(text) or {}).get("intent") == "exit"
++                )
++                print("Back to typing.")
++                continue
++
+             elif user_input == "/help":
+ 
+                 print_help()
+@@ -1785,101 +1855,16 @@ def main():
+                     )
+ 
+                 continue
+-            # NATURAL-LANGUAGE TOOL ROUTING
+-                      # NATURAL-LANGUAGE INTENT ROUTING
+             intent = core.recognize_intent(user_input)
+ 
+-            if intent:
+-
+-                if intent.get("intent") == "exit":
+-
+-                    print(
+-                        "\nSHWAN: Alright. Shutting down. Goodbye.\n"
+-                    )
+-
+-                    break
+-
+-                elif intent.get("intent") == "tool":
+-
+-                    result = core.execute_tool(
+-                        intent["tool_name"],
+-                        intent["arguments"]
+-                    )
+-
+-                    if result.success:
+-
+-                        data = result.data
+-
+-                        if intent["tool_name"] == "get_time":
+-
+-                            print(
+-                                f"\nSHWAN: The current local time is "
+-                                f"{data['time']} ({data['timezone']})."
+-                            )
+-
+-                            print(
+-                                f"Date: {data['date']}\n"
+-                            )
+-
+-                    else:
+-
+-                        print(
+-                            f"\nSHWAN: {result.message}\n"
+-                        )
+-
+-                    continue
+-
+-            if control_memories(user_input):
+-                continue
+-
+-            # STRUCTURED MEMORY: exact recall, then approved capture.
+-            if answer_from_facts(user_input):
+-                continue
+-
+-            if capture_memories(user_input):
+-                continue
+-
+-            # PERSONAL MEMORY ROUTING
+-            # Answer directly only when confident; otherwise the model handles it.
+-            if is_personal_memory_question(user_input):
+-
+-                try:
+-                    memory_result = generate_local_memory_answer(user_input)
+-                except Exception as error:
+-                    print(f"[Memory lookup failed: {type(error).__name__}]")
+-                    memory_result = {"status": "not_found"}
+-
+-                if memory_result["status"] == "success":
+-
+-                    print(f"\nSHWAN: {memory_result['answer']}\n")
+-                    print(
+-                        f"[Answered locally | "
+-                        f"Similarity: {memory_result['similarity']:.4f} | "
+-                        f"Memory ID: {memory_result['memory_id']}]\n"
+-                    )
+-                    continue
+-
+-            # INTELLIGENCE ENGINE: plan, validate, authorize, execute, verify, respond.
+-            messages.append({
+-                "role": "user",
+-                "content": user_input
+-            })
+-
+-            intelligence_result = core.process_message(
+-                user_input,
+-                messages,
+-                get_context_memories(user_input)
+-            )
+-            response = intelligence_result.message
++            if intent and intent.get("intent") == "exit":
++                print("\nSHWAN: Alright. Shutting down. Goodbye.\n")
++                break
+ 
+-            print(
+-                f"\nSHWAN: {response}\n"
+-            )
++            reply = handle_message(core, messages, user_input)
+ 
+-            messages.append({
+-                "role": "assistant",
+-                "content": response
+-            })
++            if reply:
++                print(f"\nSHWAN: {reply}\n")
+ 
+         except KeyboardInterrupt:
+ 
+diff --git a/assistant/voice/__init__.py b/assistant/voice/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/assistant/voice/audio.py b/assistant/voice/audio.py
+new file mode 100644
+index 0000000..9210133
+--- /dev/null
++++ b/assistant/voice/audio.py
+@@ -0,0 +1,34 @@
++"""Microphone capture. The mic is open only while a turn is being recorded."""
++import wave
++
++SAMPLE_RATE = 16000  # what Whisper expects
++MAX_SECONDS = 60
++
++
++def record_until_enter(path, stream_factory=None, wait=input):
++    """Record 16 kHz mono audio until Enter is pressed. Returns seconds recorded."""
++    if stream_factory is None:
++        import sounddevice
++        stream_factory = sounddevice.RawInputStream
++
++    chunks = []
++    limit = SAMPLE_RATE * 2 * MAX_SECONDS  # 2 bytes per sample
++    size = 0
++
++    def collect(data, frames, time_info, status):
++        nonlocal size
++        if size < limit:
++            chunks.append(bytes(data))
++            size += len(chunks[-1])
++
++    with stream_factory(samplerate=SAMPLE_RATE, channels=1, dtype="int16",
++                        callback=collect):
++        wait("Listening... press Enter to stop. ")
++
++    audio = b"".join(chunks)[:limit]
++    with wave.open(str(path), "wb") as file:
++        file.setnchannels(1)
++        file.setsampwidth(2)
++        file.setframerate(SAMPLE_RATE)
++        file.writeframes(audio)
++    return len(audio) / (SAMPLE_RATE * 2)
+diff --git a/assistant/voice/session.py b/assistant/voice/session.py
+new file mode 100644
+index 0000000..d664ed6
+--- /dev/null
++++ b/assistant/voice/session.py
+@@ -0,0 +1,58 @@
++"""Push-to-talk: one recording, one reply, repeat."""
++import tempfile
++from pathlib import Path
++
++from . import audio, stt, tts
++
++
++def run(handle, is_exit):
++    """handle(text) returns a reply or None. Approvals stay typed inside handle."""
++    try:
++        import sounddevice  # noqa: F401
++        stt.check_ready()
++    except (ImportError, OSError, RuntimeError) as error:
++        print(f"SHWAN: Voice mode is not ready: {error}")
++        return
++
++    try:
++        speaker = tts.Speaker()
++    except Exception as error:
++        print(f"[Speech output unavailable, replies will be text only: {error}]")
++        speaker = None
++
++    print("Voice mode. Press Enter to talk, or type q to leave.")
++
++    while True:
++        try:
++            if input("> ").strip().lower() == "q":
++                return
++
++            # The recording is deleted as soon as it has been transcribed.
++            with tempfile.TemporaryDirectory() as folder:
++                path = Path(folder) / "turn.wav"
++                if audio.record_until_enter(path) < 0.5:
++                    print("Too short, try again.")
++                    continue
++                text = stt.transcribe(path)
++
++            if not text:
++                print("I didn't catch that.")
++                continue
++
++            print(f"You said: {text}")
++
++            if is_exit(text):
++                return
++
++            reply = handle(text)
++
++            if reply:
++                print(f"\nSHWAN: {reply}\n")
++                if speaker:
++                    speaker.speak(reply)
++
++        except (KeyboardInterrupt, EOFError):
++            print()
++            return
++        except Exception as error:
++            print(f"SHWAN: Voice error: {type(error).__name__}: {error}")
+diff --git a/assistant/voice/stt.py b/assistant/voice/stt.py
+new file mode 100644
+index 0000000..301b4e3
+--- /dev/null
++++ b/assistant/voice/stt.py
+@@ -0,0 +1,27 @@
++"""Speech to text with a local whisper.cpp binary."""
++import os
++import re
++import shutil
++import subprocess
++from pathlib import Path
++
++MODEL_PATH = Path(os.environ.get(
++    "SHWAN_WHISPER_MODEL", "~/.shwan/models/ggml-small.bin")).expanduser()
++
++
++def check_ready():
++    if not shutil.which("whisper-cli"):
++        raise RuntimeError("whisper-cli not found. Run: brew install whisper-cpp")
++    if not MODEL_PATH.is_file():
++        raise RuntimeError(f"Whisper model not found at {MODEL_PATH}. See README.")
++
++
++def transcribe(path, language="auto"):
++    result = subprocess.run(
++        ["whisper-cli", "-m", str(MODEL_PATH), "-f", str(path),
++         "-l", language, "-nt", "-np"],
++        capture_output=True, text=True, check=True, timeout=120,
++    )
++    # Drop markers such as [BLANK_AUDIO] or (music).
++    text = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", result.stdout)
++    return " ".join(text.split())
+diff --git a/assistant/voice/tts.py b/assistant/voice/tts.py
+new file mode 100644
+index 0000000..40875c8
+--- /dev/null
++++ b/assistant/voice/tts.py
+@@ -0,0 +1,25 @@
++"""Text to speech with Kokoro on Apple Silicon."""
++import os
++import re
++
++VOICE = os.environ.get("SHWAN_VOICE", "af_heart")
++
++
++def speakable(text):
++    """Remove code blocks, links and markdown so they are not read aloud."""
++    text = re.sub(r"```.*?```", " The code is on screen. ", text, flags=re.DOTALL)
++    text = re.sub(r"https?://\S+", " a link ", text)
++    text = re.sub(r"[*_`#>]+", "", text)
++    return " ".join(text.split())
++
++
++class Speaker:
++    def __init__(self):
++        from kokoro_mlx import KokoroTTS
++        self.engine = KokoroTTS.from_pretrained()
++
++    def speak(self, text):
++        text = speakable(text)
++        if text:
++            # Blocks until playback ends, so SHWAN never records itself.
++            self.engine.speak(text, voice=VOICE, stream=True)
+diff --git a/requirements-voice.txt b/requirements-voice.txt
+new file mode 100644
+index 0000000..ea4d8bc
+--- /dev/null
++++ b/requirements-voice.txt
+@@ -0,0 +1,3 @@
++-r requirements.txt
++sounddevice
++kokoro-mlx==0.1.4
+diff --git a/tests/test_voice.py b/tests/test_voice.py
+new file mode 100644
+index 0000000..5745cb5
+--- /dev/null
++++ b/tests/test_voice.py
+@@ -0,0 +1,76 @@
++import tempfile
++import unittest
++import wave
++from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import assistant.main as app
++from assistant.voice import audio, session, stt, tts
++
++
++class FakeStream:
++    def __init__(self, callback, **options):
++        self.callback = callback
++
++    def __enter__(self):
++        self.callback(b"\x00\x00" * audio.SAMPLE_RATE, audio.SAMPLE_RATE, None, None)
++        return self
++
++    def __exit__(self, *args):
++        return False
++
++
++class VoiceTests(unittest.TestCase):
++    def test_recording_is_one_second_wav(self):
++        with tempfile.TemporaryDirectory() as folder:
++            path = Path(folder) / "a.wav"
++            seconds = audio.record_until_enter(path, FakeStream, lambda prompt: "")
++            with wave.open(str(path)) as file:
++                self.assertEqual(file.getframerate(), 16000)
++        self.assertEqual(seconds, 1.0)
++
++    def test_blank_audio_marker_is_removed(self):
++        output = SimpleNamespace(stdout=" [BLANK_AUDIO]\n")
++        with patch.object(stt.subprocess, "run", return_value=output):
++            self.assertEqual(stt.transcribe("a.wav"), "")
++
++    def test_code_and_links_are_not_read_aloud(self):
++        spoken = tts.speakable("**Hi** ```x = 1``` https://a.com")
++        self.assertNotIn("x = 1", spoken)
++        self.assertNotIn("http", spoken)
++
++    def test_voice_turn_reaches_handler_and_speaks(self):
++        said, paths = [], []
++
++        def record(path):
++            path.write_bytes(b"x")
++            paths.append(path)
++            return 2.0
++
++        class Speaker:
++            def speak(self, text):
++                said.append(text)
++
++        with patch.dict("sys.modules", {"sounddevice": SimpleNamespace()}), \
++             patch.object(stt, "check_ready"), patch.object(tts, "Speaker", Speaker), \
++             patch.object(audio, "record_until_enter", record), \
++             patch.object(stt, "transcribe", return_value="hello"), \
++             patch("builtins.input", side_effect=["", "q"]):
++            session.run(lambda text: f"got {text}", lambda text: False)
++
++        self.assertEqual(said, ["got hello"])
++        self.assertFalse(paths[0].exists())
++
++
++class SharedHandlerTests(unittest.TestCase):
++    def test_recall_goes_through_the_shared_handler(self):
++        record = {"attribute": "learning", "value": "C++", "status": "current"}
++        core = SimpleNamespace(recognize_intent=lambda text: None)
++        with patch.object(app, "current_records", return_value=[record]):
++            reply = app.handle_message(core, [], "What am I learning?")
++        self.assertIn("C++", reply)
++
++
++if __name__ == "__main__":
++    unittest.main()
