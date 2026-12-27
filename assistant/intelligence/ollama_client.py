@@ -4,10 +4,11 @@ import json
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
+from assistant.model_settings import get_chat_model
 
 
 class OllamaClient:
-    def __init__(self, base_url="http://127.0.0.1:11434", model="llama3.2:latest", timeout=120):
+    def __init__(self, base_url="http://127.0.0.1:11434", model=None, timeout=120):
         if not isinstance(base_url, str):
             raise ValueError("Ollama base URL must be a string.")
         parsed_url = urlsplit(base_url)
@@ -21,6 +22,8 @@ class OllamaClient:
             or parsed_url.fragment
         ):
             raise ValueError("SHWAN currently permits Ollama on localhost only.")
+        if model is None:
+            model = get_chat_model()
         if not isinstance(model, str) or not model.strip():
             raise ValueError("A model name is required.")
         if type(timeout) not in (int, float) or timeout <= 0:

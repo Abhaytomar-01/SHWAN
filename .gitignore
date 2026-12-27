@@ -4,6 +4,7 @@ __pycache__/
 *.pyo
 
 # Virtual environments
+.venv312/
 .venv/
 venv/
 
@@ -41,3 +42,6 @@ memory/*.sqlite3-*
 *.zip
 
 .venv-*/
+
+# Local development proposals
+development_proposals/

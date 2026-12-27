@@ -44,6 +44,7 @@ def load_records_read_only():
 
 
 def main():
+
     records = load_records_read_only()
     plan = build_cleanup_plan(records)
 

@@ -7,6 +7,7 @@ import re
 
 from .control import is_current
 from .normalization import normalize_text
+from .importance import prioritize_facts
 
 TYPES = {"personal", "preference", "goal", "project", "learning", "temporary"}
 ATTRIBUTE_ALIASES = {"studying": "learning", "study": "learning",
@@ -69,7 +70,7 @@ def propose_facts(client, message, limit=5):
         if key not in seen:
             seen.add(key)
             facts.append({"type": kind, "attribute": attribute, "value": value, "quote": quote})
-    return facts[:limit]
+    return prioritize_facts(facts)[:limit]
 
 
 def is_saved(fact, records):

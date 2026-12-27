@@ -21,6 +21,10 @@ from memory.database import (
     get_memory_history
 )
 from assistant.core import SHWANCore
+from assistant.development import (
+    create_proposal, development_request, record_event, source_for_feedback,
+)
+from assistant.model_settings import get_chat_model
 from assistant.voice import session as voice_session
 from assistant.intelligence.ollama_client import OllamaClient
 from memory.v2.capture import should_propose, propose_facts, is_saved, recall, replaced_by
@@ -35,7 +39,7 @@ from memory.v2.retrieval import retrieve
 # CONFIGURATION
 # =====================================
 
-CHAT_MODEL = "llama3.2:latest"
+CHAT_MODEL = get_chat_model()
 EMBED_MODEL = "nomic-embed-text"
 
 OLLAMA_URL = "http://127.0.0.1:11434"
@@ -49,7 +53,9 @@ DUPLICATE_SIMILARITY_THRESHOLD = 0.88
 
 
 SYSTEM_PROMPT = """
-You are SHWAN, a personal AI assistant.
+You are SHWAN, a personal AI assistant created by Abhay.
+When asked who created you, say that Abhay created you.
+Keep spoken replies concise and natural.
 
 You communicate naturally in English, Hindi and Hinglish.
 
@@ -1127,6 +1133,21 @@ def answer_from_facts(question):
         print(f"[Memory lookup failed: {type(error).__name__}]")
         return None
 
+    is_name_question = bool(re.fullmatch(
+        r"\s*(?:what(?:'s| is) my name|who am i|do you (?:know|remember) my name)[?.!\s]*",
+        question.casefold().replace("’", "'")
+    ))
+    if is_name_question:
+        names = list(dict.fromkeys(
+            r["value"] for r in matches if r.get("attribute") == "name" and r.get("value")
+        ))
+        if len(names) == 1:
+            return f"Your name is {names[0]}."
+        if len(names) > 1:
+            return "I have more than one saved name. Please check /structured."
+        return ("I don't have a saved name in this SHWAN memory yet. "
+                "Say or type 'My name is ...' and approve saving it.")
+
     if not matches:
         return None
 
@@ -1502,7 +1523,9 @@ remember: <information>  Save or update a memory
 /search <query>          Search memories semantically
 /history <id>            Display previous versions of a memory
 /delete <id>             Delete a memory
-/voice                   Talk to SHWAN (push-to-talk)
+/develop <feedback>      Draft a review-only development proposal
+/voice                   Hands-free voice mode
+/ptt                     Push-to-talk voice mode
 /help                    Display commands
 /exit                    Exit SHWAN
 """)
@@ -1512,11 +1535,21 @@ remember: <information>  Save or update a memory
 # ONE MESSAGE, TYPED OR SPOKEN
 # =====================================
 
-def handle_message(core, messages, user_input):
+def handle_message(core, messages, user_input, *, reply_language=None):
     """Run one request. Returns the reply text, or None if already handled.
 
     Memory prompts and action approvals are asked on screen and typed.
     """
+
+    feedback = development_request(user_input)
+    if feedback is not None:
+        try:
+            path = create_proposal(feedback, core.ollama_client,
+                                   source=source_for_feedback(feedback))
+            print(f"[Development proposal: {path}]")
+            return "I saved a development proposal for your review."
+        except Exception as error:
+            return f"Could not draft a proposal: {type(error).__name__}: {error}"
 
     intent = core.recognize_intent(user_input)
 
@@ -1561,10 +1594,15 @@ def handle_message(core, messages, user_input):
     # INTELLIGENCE ENGINE: plan, validate, authorize, execute, verify, respond.
     messages.append({"role": "user", "content": user_input})
 
-    reply = core.process_message(
-        user_input, messages, get_context_memories(user_input)
-    ).message
-
+    result = core.process_message(
+        user_input, messages, get_context_memories(user_input),
+        reply_language=reply_language
+    )
+    if result.kind == "planning_error":
+        record_event("planning_error")
+        messages.pop()
+        return "I had trouble understanding that. Please try again."
+    reply = result.message
     messages.append({"role": "assistant", "content": reply})
 
     return reply
@@ -1574,7 +1612,7 @@ def handle_message(core, messages, user_input):
 # MAIN APPLICATION
 # =====================================
 
-def main():
+def main(*, voice_only=False):
 
     print("\nInitializing SHWAN...")
 
@@ -1614,6 +1652,15 @@ def main():
         }
     ]
 
+    if voice_only:
+        print("\nSHWAN is ready in hands-free voice mode.")
+        voice_session.run(
+            lambda text, language: handle_message(core, messages, text, reply_language=language),
+            lambda text: (core.recognize_intent(text) or {}).get("intent") == "exit",
+            hands_free=True,
+        )
+        return
+
     print("\nSHWAN is ready.")
     print("Type /help to see available commands.\n")
 
@@ -1640,11 +1687,12 @@ def main():
                 print("SHWAN: Goodbye.")
                 break
 
-            elif user_input == "/voice":
+            elif user_input in ("/voice", "/ptt"):
 
                 voice_session.run(
-                    lambda text: handle_message(core, messages, text),
-                    lambda text: (core.recognize_intent(text) or {}).get("intent") == "exit"
+                    lambda text, language: handle_message(core, messages, text, reply_language=language),
+                    lambda text: (core.recognize_intent(text) or {}).get("intent") == "exit",
+                    hands_free=user_input == "/voice",
                 )
                 print("Back to typing.")
                 continue
@@ -1893,4 +1941,9 @@ def main():
 # =====================================
 
 if __name__ == "__main__":
-    main()
+    import argparse
+    parser = argparse.ArgumentParser(description="Run SHWAN")
+    parser.add_argument("--voice", action="store_true",
+                        help="Start hands-free voice mode directly")
+    options = parser.parse_args()
+    main(voice_only=options.voice)

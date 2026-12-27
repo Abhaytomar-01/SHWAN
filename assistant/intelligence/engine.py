@@ -54,14 +54,14 @@ class IntelligenceEngine:
             record["data"] = result.data
         return record
 
-    def process(self, user_input, conversation=None, memories=None):
+    def process(self, user_input, conversation=None, memories=None, *, reply_language=None):
         if not isinstance(user_input, str) or not user_input.strip():
             return IntelligenceResult(False, "Please provide a request.", "invalid_input")
         history = self.context.sanitize(conversation or [])
         if not history or history[-1].get("role") != "user" or history[-1].get("content") != user_input:
             history.append({"role": "user", "content": user_input[-4000:]})
         try:
-            plan = self.planner.plan(history, memories)
+            plan = self.planner.plan(history, memories, reply_language=reply_language)
         except Exception as exc:
             return IntelligenceResult(False, f"I couldn't create a reliable task plan: {exc}", "planning_error")
 
@@ -96,7 +96,7 @@ class IntelligenceEngine:
             )
             try:
                 current = self.planner.plan(
-                    history + [{"role": "user", "content": observation}], memories
+                    history + [{"role": "user", "content": observation}], memories, reply_language=reply_language
                 )
             except Exception:
                 break
@@ -104,7 +104,7 @@ class IntelligenceEngine:
                 break
 
         try:
-            message = self.responses.from_execution(user_input, records)
+            message = self.responses.from_execution(user_input, records, reply_language=reply_language)
         except Exception:
             # Fallback uses only the verified local execution records.
             summaries = [f"{r['tool']}: {r['status']}" for r in records]

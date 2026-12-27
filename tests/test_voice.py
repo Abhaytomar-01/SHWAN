@@ -49,7 +49,7 @@ class VoiceTests(unittest.TestCase):
             return 2.0
 
         class Speaker:
-            def speak(self, text):
+            def speak(self, text, *, language="en"):
                 said.append(text)
 
         with patch.dict("sys.modules", {"sounddevice": SimpleNamespace()}), \
@@ -57,7 +57,7 @@ class VoiceTests(unittest.TestCase):
              patch.object(audio, "record_until_enter", record), \
              patch.object(stt, "transcribe", return_value="hello"), \
              patch("builtins.input", side_effect=["", "q"]):
-            session.run(lambda text: f"got {text}", lambda text: False)
+            session.run(lambda text, **options: f"got {text}", lambda text: False)
 
         self.assertEqual(said, ["got hello"])
         self.assertFalse(paths[0].exists())

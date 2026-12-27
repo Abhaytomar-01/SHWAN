@@ -7,11 +7,12 @@ from tools.action_engine import ActionEngine
 from tools.builtin import register_builtin_tools
 from tools.mac import register_mac_tools
 from assistant.intent_router import IntentRouter
+from assistant.model_settings import get_chat_model
 from assistant.intelligence import IntelligenceEngine, OllamaClient
 
 
 class SHWANCore:
-    def __init__(self, ollama_client=None, chat_model="llama3.2:latest"):
+    def __init__(self, ollama_client=None, chat_model=None):
         self.registry = ToolRegistry()
         self.permission_manager = PermissionManager()
         self.approval_manager = ApprovalManager()
@@ -21,7 +22,7 @@ class SHWANCore:
             self.registry, self.permission_manager, self.approval_manager
         )
         self.intent_router = IntentRouter(self.registry)
-        self.ollama_client = ollama_client or OllamaClient(model=chat_model)
+        self.ollama_client = ollama_client or OllamaClient(model=chat_model or get_chat_model())
         self.intelligence = IntelligenceEngine(
             client=self.ollama_client,
             registry=self.registry,
@@ -35,6 +36,6 @@ class SHWANCore:
     def recognize_intent(self, user_input: str):
         return self.intent_router.recognize(user_input)
 
-    def process_message(self, user_input: str, conversation=None, memories=None):
+    def process_message(self, user_input: str, conversation=None, memories=None, *, reply_language=None):
         """Run model-assisted reasoning after deterministic routes have had first refusal."""
-        return self.intelligence.process(user_input, conversation, memories)
+        return self.intelligence.process(user_input, conversation, memories, reply_language=reply_language)

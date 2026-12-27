@@ -3,9 +3,10 @@ import tempfile
 from pathlib import Path
 
 from . import audio, stt, tts
+from assistant.voice_language import default_language, reply_language
 
 
-def run(handle, is_exit):
+def run(handle, is_exit, *, hands_free=False):
     """handle(text) returns a reply or None. Approvals stay typed inside handle."""
     try:
         import sounddevice  # noqa: F401
@@ -20,12 +21,30 @@ def run(handle, is_exit):
         print(f"[Speech output unavailable, replies will be text only: {error}]")
         speaker = None
 
-    print("Voice mode. Press Enter to talk, or type q to leave.")
+    language = default_language()
+    if hands_free:
+        from . import handsfree
+        try:
+            handsfree.run(handle, is_exit, speaker, language)
+        except Exception as error:
+            print(f"SHWAN: Hands-free error: {type(error).__name__}: {error}")
+        return
+    print(f"Voice mode ({language}). Enter to talk, q to leave.")
+    print("Type /english, /hindi, or /auto to change language.")
 
     while True:
         try:
-            if input("> ").strip().lower() == "q":
+            command = input("> ").strip().lower()
+            if command == "q":
                 return
+            modes = {"/english": "en", "/hindi": "hi", "/auto": "auto"}
+            if command in modes:
+                language = modes[command]
+                print(f"Voice language: {language}")
+                continue
+            if command:
+                print("Press Enter to talk, or type q to leave.")
+                continue
 
             # The recording is deleted as soon as it has been transcribed.
             with tempfile.TemporaryDirectory() as folder:
@@ -33,7 +52,7 @@ def run(handle, is_exit):
                 if audio.record_until_enter(path) < 0.5:
                     print("Too short, try again.")
                     continue
-                text = stt.transcribe(path)
+                text = stt.transcribe(path, language=language)
 
             if not text:
                 print("I didn't catch that.")
@@ -44,15 +63,16 @@ def run(handle, is_exit):
             if is_exit(text):
                 return
 
-            reply = handle(text)
+            reply = handle(text, language=language)
 
             if reply:
                 print(f"\nSHWAN: {reply}\n")
                 if speaker:
-                    speaker.speak(reply)
+                    speaker.speak(reply, language=reply_language(reply, language))
 
         except (KeyboardInterrupt, EOFError):
             print()
             return
         except Exception as error:
             print(f"SHWAN: Voice error: {type(error).__name__}: {error}")
+

@@ -1,6 +1,7 @@
 """Deterministic hybrid retrieval over already-decrypted in-memory records."""
 import re
 from .models import MemoryFact, RetrievalResult
+from .importance import importance_score
 from .normalization import lexical_score, normalize_text, tokens
 
 
@@ -65,4 +66,6 @@ def retrieve(query: str, records, limit: int = 5) -> list[RetrievalResult]:
             reasons.append("value_match")
         if score > 0:
             results.append(RetrievalResult(fact=fact, score=min(score, 1.0), reasons=tuple(reasons)))
-    return sorted(results, key=lambda r: r.score, reverse=True)[:limit]
+    # Importance breaks close relevance ties without admitting unrelated facts.
+    return sorted(results, key=lambda r: r.score + 0.04 * importance_score(r.fact) / 100,
+                  reverse=True)[:limit]
