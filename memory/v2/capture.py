@@ -73,6 +73,7 @@ def is_saved(fact, records):
     return any(
         r.get("attribute") == fact["attribute"]
         and normalize_text(r.get("value") or "") == normalize_text(fact["value"])
+        and r.get("status") != "past"
         for r in records
     )
 
@@ -85,7 +86,7 @@ def recall(question, records):
     matches = []
     for record in records:
         attribute = record.get("attribute")
-        if not attribute or record.get("status") == "archived":
+        if not attribute or record.get("status") in ("archived", "past"):
             continue
         pattern = RECALL_WORDS.get(attribute)
         if pattern is None and attribute.startswith("favourite "):
@@ -93,3 +94,27 @@ def recall(question, records):
         if pattern and re.search(rf"\b(?:{pattern})\b", q):
             matches.append(record)
     return matches
+
+
+# A new language replaces the previous one from the same group only.
+LANGUAGE_GROUPS = (
+    {"c", "c++", "c#", "python", "java", "javascript", "typescript", "rust", "go",
+     "golang", "swift", "kotlin", "ruby", "php", "dart", "r", "scala", "sql"},
+    {"english", "hindi", "spanish", "french", "german", "japanese", "korean",
+     "chinese", "mandarin", "russian", "arabic", "italian", "sanskrit", "urdu"},
+)
+
+
+def replaced_by(fact, records, message):
+    """Current learning records that this new language replaces."""
+    if fact["attribute"] != "learning":
+        return []
+    if re.search(r"\b(also|too|as well|along with|bhi)\b", message.casefold()):
+        return []
+    new = normalize_text(fact["value"])
+    group = next((g for g in LANGUAGE_GROUPS if new in g), set())
+    return [
+        r for r in records
+        if r.get("attribute") == "learning" and r.get("status") == "current"
+        and normalize_text(r.get("value") or "") in group - {new}
+    ]

@@ -21,7 +21,7 @@ from memory.database import (
 )
 from assistant.core import SHWANCore
 from assistant.intelligence.ollama_client import OllamaClient
-from memory.v2.capture import should_propose, propose_facts, is_saved, recall
+from memory.v2.capture import should_propose, propose_facts, is_saved, recall, replaced_by
 
 
 # =====================================
@@ -594,7 +594,11 @@ def retrieve_relevant_memories(
         purpose="query"
     )
 
-    memories = get_memories()
+    past_ids = {
+        record["id"] for record in get_structured_memories()
+        if record["status"] == "past"
+    }
+    memories = [m for m in get_memories() if m[0] not in past_ids]
 
     scored_memories = []
 
@@ -965,6 +969,13 @@ def capture_memories(message):
                 source="user_chat"
             )
             print("Saved.")
+
+            # Kept as history, but no longer treated as current.
+            for old in replaced_by(fact, records, message):
+                update_memory_metadata(
+                    old["id"], old["memory_type"], old["subject"], "past"
+                )
+                print(f"No longer current: learning {old['value']}")
 
         except Exception as error:
             print(f"Could not save: {type(error).__name__}")
