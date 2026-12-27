@@ -1,0 +1,75 @@
+"""macOS actions. No shell is used, and every tool needs the user's approval."""
+import re
+import subprocess
+from pathlib import Path
+
+from tools.permissions import PermissionLevel
+from tools.registry import ToolDefinition
+
+SEARCH_FOLDERS = ("Desktop", "Documents", "Downloads")
+
+REMINDER_SCRIPT = """on run argv
+    set minutesLater to (item 2 of argv) as integer
+    tell application "Reminders"
+        if minutesLater > 0 then
+            make new reminder with properties {name:(item 1 of argv), remind me date:((current date) + minutesLater * 60)}
+        else
+            make new reminder with properties {name:(item 1 of argv)}
+        end if
+    end tell
+end run"""
+
+
+def _run(command):
+    subprocess.run(command, check=True, capture_output=True, timeout=30)
+
+
+def open_app(name):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .+&'-]{0,60}", name):
+        raise ValueError("Invalid application name.")
+    _run(["open", "-a", name])
+    return {"opened": name}
+
+
+def search_files(query, home=None):
+    """Match file names only; file contents are never read."""
+    needle = query.strip().casefold()
+    if len(needle) < 2:
+        raise ValueError("Search text is too short.")
+    home = Path(home) if home else Path.home()
+    found = []
+    for folder in SEARCH_FOLDERS:
+        for path in (home / folder).rglob("*"):
+            relative = path.relative_to(home)
+            if any(part.startswith(".") or part in ("node_modules", "__pycache__")
+                   for part in relative.parts):
+                continue
+            if needle in path.name.casefold() and path.is_file():
+                found.append(str(relative))
+                if len(found) == 20:
+                    return {"files": found, "truncated": True}
+    return {"files": found, "truncated": False}
+
+
+def set_reminder(title, minutes=0):
+    if not title.strip() or len(title) > 200 or not 0 <= minutes <= 525600:
+        raise ValueError("Invalid reminder.")
+    _run(["osascript", "-e", REMINDER_SCRIPT, title.strip(), str(minutes)])
+    return {"reminder": title.strip(), "minutes": minutes}
+
+
+def register_mac_tools(registry):
+    text = {"type": "string"}
+    for name, description, handler, properties, required in (
+        ("open_app", "Open an application on this Mac by name.", open_app,
+         {"name": text}, ["name"]),
+        ("search_files", "Find files by name in Desktop, Documents and Downloads.",
+         search_files, {"query": text}, ["query"]),
+        ("set_reminder", "Create a reminder. minutes is how long from now; 0 means no alert time.",
+         set_reminder, {"title": text, "minutes": {"type": "integer"}}, ["title"]),
+    ):
+        registry.register(ToolDefinition(
+            name=name, description=description, handler=handler,
+            parameters={"type": "object", "properties": properties, "required": required},
+            permission_level=PermissionLevel.RESTRICTED,
+        ))

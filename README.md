@@ -71,3 +71,21 @@ SHWAN/
 - **Key Management:** macOS Keychain
 - **Embeddings:** nomic-embed-text
 - **
+
+## Setup
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+ollama pull llama3.2
+ollama pull nomic-embed-text
+python -m memory.setup_key
+python -m assistant.main
+```
+
+## What SHWAN can do
+
+- Remember facts after you approve them; `forget that ...` deletes them.
+- `I finished learning ...` moves a fact into the past.
+- Open apps, search file names and set reminders on macOS, each with your approval.

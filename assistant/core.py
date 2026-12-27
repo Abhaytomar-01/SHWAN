@@ -5,6 +5,7 @@ from tools.permissions import PermissionManager
 from tools.approval import ApprovalManager
 from tools.action_engine import ActionEngine
 from tools.builtin import register_builtin_tools
+from tools.mac import register_mac_tools
 from assistant.intent_router import IntentRouter
 from assistant.intelligence import IntelligenceEngine, OllamaClient
 
@@ -15,6 +16,7 @@ class SHWANCore:
         self.permission_manager = PermissionManager()
         self.approval_manager = ApprovalManager()
         register_builtin_tools(self.registry)
+        register_mac_tools(self.registry)
         self.action_engine = ActionEngine(
             self.registry, self.permission_manager, self.approval_manager
         )

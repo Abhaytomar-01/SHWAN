@@ -14,6 +14,7 @@ from memory.database import (
     get_structured_memories,
     update_memory_metadata,
     delete_memory,
+    purge_memory,
     get_memories_without_embeddings,
     update_memory_embedding,
     update_memory_with_history,
@@ -22,6 +23,11 @@ from memory.database import (
 from assistant.core import SHWANCore
 from assistant.intelligence.ollama_client import OllamaClient
 from memory.v2.capture import should_propose, propose_facts, is_saved, recall, replaced_by
+from memory.v2.control import (
+    is_current, temporary_status, forget_target, finished_target, mentions, conflicts
+)
+from memory.v2.extraction import extract_facts
+from memory.v2.retrieval import retrieve
 
 
 # =====================================
@@ -596,7 +602,7 @@ def retrieve_relevant_memories(
 
     past_ids = {
         record["id"] for record in get_structured_memories()
-        if record["status"] == "past"
+        if not is_current(record)
     }
     memories = [m for m in get_memories() if m[0] not in past_ids]
 
@@ -907,20 +913,107 @@ def generate_local_memory_answer(question):
     }
 
 
-def get_context_memories(question, limit=5):
-    """Relevant memory texts for the model. Chat still works if lookup fails."""
+def needs_personal_context(question):
+    return bool(re.search(
+        r"\b(i|i'm|my|me|mine|mera|meri|mujhe)\b", question, re.IGNORECASE
+    ))
 
-    try:
-        memories = retrieve_relevant_memories(question, limit=limit)
-    except Exception as error:
-        print(f"[Memory lookup failed: {type(error).__name__}]")
+
+def current_records():
+    """Current memories, with attribute and value filled in for older ones."""
+
+    records = []
+
+    for record in get_structured_memories():
+        if not is_current(record) or record["category"] not in ("personal", "general"):
+            continue
+        if not record.get("attribute"):
+            facts = extract_facts(record["content"] or "")
+            if len(facts) == 1:
+                record = {**record, "attribute": facts[0].attribute,
+                          "value": facts[0].value}
+        records.append(record)
+
+    return records
+
+
+def get_context_memories(question, limit=5):
+    """A few relevant, current facts, only when the request is personal."""
+
+    if not needs_personal_context(question):
         return []
 
-    return [
-        memory["content"]
-        for memory in remove_duplicate_memories(memories)
-        if memory["category"] in ("personal", "general")
-    ]
+    found = []
+
+    try:
+        found = [
+            result.fact.content
+            for result in retrieve(question, current_records(), limit)
+            if result.score >= 0.2
+        ]
+    except Exception as error:
+        print(f"[Memory lookup failed: {type(error).__name__}]")
+
+    try:
+        found += [
+            memory["content"]
+            for memory in retrieve_relevant_memories(question, limit=limit)
+            if memory["category"] in ("personal", "general")
+        ]
+    except Exception as error:
+        print(f"[Semantic lookup failed: {type(error).__name__}]")
+
+    return list(dict.fromkeys(found))[:limit]
+
+
+def set_status(record, status):
+    update_memory_metadata(
+        record["id"], record["memory_type"], record["subject"], status
+    )
+
+
+def control_memories(message):
+    """Handle 'forget ...' and 'I finished learning ...'."""
+
+    target = forget_target(message)
+    finished = finished_target(message)
+
+    if target is None and finished is None:
+        return False
+
+    records = get_structured_memories()
+
+    if finished:
+        matches = [
+            r for r in records
+            if r.get("attribute") == "learning" and is_current(r)
+            and mentions(r, finished)
+        ]
+    else:
+        matches = [r for r in records if mentions(r, target)]
+
+    if not matches:
+        print("\nSHWAN: I found no matching memory. Use /structured to check.")
+        return True
+
+    for record in matches:
+        print(f"- [{record['id']}] {record['content']}")
+
+    if finished:
+        if input("Mark as finished? [y/N] ").strip().lower() == "y":
+            for record in matches:
+                set_status(record, "past")
+            print("SHWAN: Marked as past.")
+        return True
+
+    if input("Permanently delete these, including history? Type yes: ").strip().lower() == "yes":
+        for record in matches:
+            purge_memory(record["id"])
+        print("SHWAN: Deleted.")
+    else:
+        print("SHWAN: Nothing was deleted.")
+
+    return True
 
 
 def capture_memories(message):
@@ -939,10 +1032,7 @@ def capture_memories(message):
         print(f"[Memory proposal failed: {type(error).__name__}]")
         return False
 
-    facts = [
-        fact for fact in facts
-        if fact["type"] != "temporary" and not is_saved(fact, records)
-    ]
+    facts = [fact for fact in facts if not is_saved(fact, records)]
 
     for fact in facts:
         print(f"\nRemember this? {fact['attribute']}: {fact['value']}")
@@ -951,30 +1041,44 @@ def capture_memories(message):
             print("Not saved.")
             continue
 
+        clashes = conflicts(fact, records)
+
+        if clashes:
+            old_values = ", ".join(r["value"] for r in clashes)
+            if input(f"Replace {old_values} with {fact['value']}? [y/N] ").strip().lower() != "y":
+                print("Kept the old one.")
+                continue
+
+        status = (
+            temporary_status(message)
+            if fact["type"] == "temporary" else "current"
+        )
+
         try:
             try:
-                embedding = generate_embedding(message, purpose="document")
+                embedding = generate_embedding(fact["quote"], purpose="document")
             except Exception:
                 embedding = None
 
             save_memory(
                 "personal",
-                message,
+                fact["quote"],
                 embedding=embedding,
                 memory_type=fact["type"],
                 subject=fact["value"],
-                status="current",
+                status=status,
                 attribute=fact["attribute"],
                 value=fact["value"],
                 source="user_chat"
             )
             print("Saved.")
 
+            for old in clashes:
+                set_status(old, "past")
+
             # Kept as history, but no longer treated as current.
             for old in replaced_by(fact, records, message):
-                update_memory_metadata(
-                    old["id"], old["memory_type"], old["subject"], "past"
-                )
+                set_status(old, "past")
                 print(f"No longer current: learning {old['value']}")
 
         except Exception as error:
@@ -1420,7 +1524,7 @@ def main():
     ]
 
     print("\nSHWAN is ready.")
-    print("Type /help to see available commands.\\n")
+    print("Type /help to see available commands.\n")
 
     while True:
 
@@ -1462,18 +1566,18 @@ def main():
                     data = result.data
 
                     print(
-                        f"\\nSHWAN: The current local time is "
+                        f"\nSHWAN: The current local time is "
                         f"{data['time']} ({data['timezone']})."
                     )
 
                     print(
-                        f"Date: {data['date']}\\n"
+                        f"Date: {data['date']}\n"
                     )
 
                 else:
 
                     print(
-                        f"\\nSHWAN: {result.message}\\n"
+                        f"\nSHWAN: {result.message}\n"
                     )
 
                 continue
@@ -1616,7 +1720,7 @@ def main():
                         )
 
                         print(
-                            "\\nSHWAN: New memory saved successfully."
+                            "\nSHWAN: New memory saved successfully."
                         )
 
                         print(
@@ -1634,13 +1738,13 @@ def main():
                     elif action == "updated":
 
                         print(
-                            "\\nSHWAN: Memory update completed."
+                            "\nSHWAN: Memory update completed."
                         )
 
                     else:
 
                         print(
-                            "\\nSHWAN: No new memory was saved."
+                            "\nSHWAN: No new memory was saved."
                         )
 
                 except Exception as error:
@@ -1695,6 +1799,9 @@ def main():
 
                     continue
 
+            if control_memories(user_input):
+                continue
+
             # STRUCTURED MEMORY: exact recall, then approved capture.
             if answer_from_facts(user_input):
                 continue
@@ -1747,7 +1854,7 @@ def main():
         except KeyboardInterrupt:
 
             print(
-                "\\nSHWAN: Shutting down."
+                "\nSHWAN: Shutting down."
             )
 
             break

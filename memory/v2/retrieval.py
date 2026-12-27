@@ -13,7 +13,7 @@ ATTRIBUTE_ALIASES = {
 def _attribute_hint(query: str) -> str:
     q = normalize_text(query)
     for attribute, aliases in ATTRIBUTE_ALIASES.items():
-        if any(alias in q for alias in aliases):
+        if any(re.search(rf"\b{re.escape(alias)}\b", q) for alias in aliases):
             return attribute
     return ""
 

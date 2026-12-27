@@ -18,8 +18,14 @@ def exact_duplicate(left: str, right: str) -> bool:
     return normalize_text(left) == normalize_text(right)
 
 
+STOPWORDS = frozenset(
+    "am an and are as at be by can do for from how in is it me my of on or "
+    "should so that the this to was we what when which who with you your".split()
+)
+
+
 def lexical_score(query: str, candidate: str) -> float:
-    q, c = tokens(query), tokens(candidate)
+    q, c = tokens(query) - STOPWORDS, tokens(candidate) - STOPWORDS
     if not q or not c:
         return 0.0
     overlap = len(q & c)

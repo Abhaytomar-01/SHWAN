@@ -739,6 +739,38 @@ def get_memory_history(memory_id):
 # MEMORY DELETION
 # ==========================================
 
+def purge_memory(memory_id):
+    """Permanently remove a memory, its history and any archived copy."""
+
+    connection = connect_db()
+
+    try:
+        connection.execute("PRAGMA secure_delete = ON")
+
+        with connection:
+            tables = {
+                row[0] for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+            deleted = connection.execute(
+                "DELETE FROM memories WHERE id = ?", (memory_id,)
+            ).rowcount
+            connection.execute(
+                "DELETE FROM memory_history WHERE memory_id = ?", (memory_id,)
+            )
+            if "memory_archive" in tables:
+                deleted += connection.execute(
+                    "DELETE FROM memory_archive WHERE original_memory_id = ?",
+                    (memory_id,)
+                ).rowcount
+
+        return deleted > 0
+
+    finally:
+        connection.close()
+
+
 def delete_memory(memory_id):
 
     connection = connect_db()

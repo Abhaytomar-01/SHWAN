@@ -5,6 +5,7 @@ This module never touches the database. Saving needs user approval in main.py.
 import json
 import re
 
+from .control import is_current
 from .normalization import normalize_text
 
 TYPES = {"personal", "preference", "goal", "project", "learning", "temporary"}
@@ -31,6 +32,8 @@ def should_propose(message):
     """Only first-person or 'currently ...' statements, never questions."""
     text = message.strip().casefold()
     if not text or text.startswith("/") or "?" in text:
+        return False
+    if re.match(r"(please\s+)?(open|launch|remind|find|search|forget|i want you to|i need you to)\b", text):
         return False
     if re.match(r"(what|who|how|why|when|where|which|can|could|do|does|is|are|should|tell|show|explain)\b", text):
         return False
@@ -73,7 +76,7 @@ def is_saved(fact, records):
     return any(
         r.get("attribute") == fact["attribute"]
         and normalize_text(r.get("value") or "") == normalize_text(fact["value"])
-        and r.get("status") != "past"
+        and is_current(r)
         for r in records
     )
 
@@ -81,12 +84,12 @@ def is_saved(fact, records):
 def recall(question, records):
     """Exact attribute lookup. Returns every match, so conflicts are not guessed."""
     q = question.casefold().replace("favorite", "favourite")
-    if not re.search(r"\b(i|my)\b", q) or not re.match(r"\s*(what|who|which)\b", q):
+    if not re.search(r"\b(i|my)\b", q) or not re.match(r"\s*(what|who|which|tell me|list|show)\b", q):
         return []
     matches = []
     for record in records:
         attribute = record.get("attribute")
-        if not attribute or record.get("status") in ("archived", "past"):
+        if not attribute or not is_current(record):
             continue
         pattern = RECALL_WORDS.get(attribute)
         if pattern is None and attribute.startswith("favourite "):
