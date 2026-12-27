@@ -209,7 +209,10 @@ def create_tables(connection):
             "embedding": "TEXT",
             "memory_type": "TEXT",
             "subject": "TEXT",
-            "status": "TEXT"
+            "status": "TEXT",
+            "attribute": "TEXT",
+            "value": "TEXT",
+            "source": "TEXT"
         }
     )
 
@@ -257,7 +260,10 @@ def save_memory(
     embedding=None,
     memory_type=None,
     subject=None,
-    status=None
+    status=None,
+    attribute=None,
+    value=None,
+    source=None
 ):
 
     connection = connect_db()
@@ -288,16 +294,22 @@ def save_memory(
                 embedding,
                 memory_type,
                 subject,
-                status
+                status,
+                attribute,
+                value,
+                source
             )
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             encrypted_category,
             encrypted_content,
             encrypted_embedding,
             encrypted_type,
             encrypted_subject,
-            encrypted_status
+            encrypted_status,
+            encrypt_value(attribute),
+            encrypt_value(value),
+            encrypt_value(source)
         ))
 
         connection.commit()
@@ -372,7 +384,10 @@ def get_structured_memories():
                 embedding,
                 memory_type,
                 subject,
-                status
+                status,
+                attribute,
+                value,
+                source
             FROM memories
             ORDER BY id
         """)
@@ -395,7 +410,10 @@ def get_structured_memories():
             embedding,
             memory_type,
             subject,
-            status
+            status,
+            attribute,
+            value,
+            source
         ) = record
 
         memories.append({
@@ -407,7 +425,10 @@ def get_structured_memories():
             "embedding": decrypt_value(embedding),
             "memory_type": decrypt_value(memory_type),
             "subject": decrypt_value(subject),
-            "status": decrypt_value(status)
+            "status": decrypt_value(status),
+            "attribute": decrypt_value(attribute),
+            "value": decrypt_value(value),
+            "source": decrypt_value(source)
 
         })
 
@@ -621,7 +642,9 @@ def update_memory_with_history(
                 embedding = ?,
                 memory_type = ?,
                 subject = ?,
-                status = ?
+                status = ?,
+                attribute = NULL,
+                value = NULL
             WHERE id = ?
         """, (
             encrypted_new_category,

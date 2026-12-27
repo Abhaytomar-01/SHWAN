@@ -20,6 +20,8 @@ from memory.database import (
     get_memory_history
 )
 from assistant.core import SHWANCore
+from assistant.intelligence.ollama_client import OllamaClient
+from memory.v2.capture import should_propose, propose_facts, is_saved, recall
 
 
 # =====================================
@@ -917,6 +919,79 @@ def get_context_memories(question, limit=5):
     ]
 
 
+def capture_memories(message):
+    """Propose facts and save only the ones the user approves.
+
+    Returns True if the message was handled here.
+    """
+
+    if not should_propose(message):
+        return False
+
+    try:
+        facts = propose_facts(OllamaClient(model=CHAT_MODEL), message)
+        records = get_structured_memories()
+    except Exception as error:
+        print(f"[Memory proposal failed: {type(error).__name__}]")
+        return False
+
+    facts = [
+        fact for fact in facts
+        if fact["type"] != "temporary" and not is_saved(fact, records)
+    ]
+
+    for fact in facts:
+        print(f"\nRemember this? {fact['attribute']}: {fact['value']}")
+
+        if input("[y/N] ").strip().lower() != "y":
+            print("Not saved.")
+            continue
+
+        try:
+            try:
+                embedding = generate_embedding(message, purpose="document")
+            except Exception:
+                embedding = None
+
+            save_memory(
+                "personal",
+                message,
+                embedding=embedding,
+                memory_type=fact["type"],
+                subject=fact["value"],
+                status="current",
+                attribute=fact["attribute"],
+                value=fact["value"],
+                source="user_chat"
+            )
+            print("Saved.")
+
+        except Exception as error:
+            print(f"Could not save: {type(error).__name__}")
+
+    return bool(facts)
+
+
+def answer_from_facts(question):
+    """Answer directly from stored attributes. Returns True if answered."""
+
+    try:
+        matches = recall(question, get_structured_memories())
+    except Exception as error:
+        print(f"[Memory lookup failed: {type(error).__name__}]")
+        return False
+
+    if not matches:
+        return False
+
+    print("\nSHWAN: Here is what you told me:")
+
+    for record in matches:
+        print(f"- {record['attribute']}: {record['value']} [memory {record['id']}]")
+
+    return True
+
+
 # =====================================
 # DUPLICATE MEMORY DETECTION
 # =====================================
@@ -1608,6 +1683,13 @@ def main():
                         )
 
                     continue
+
+            # STRUCTURED MEMORY: exact recall, then approved capture.
+            if answer_from_facts(user_input):
+                continue
+
+            if capture_memories(user_input):
+                continue
 
             # PERSONAL MEMORY ROUTING
             # Answer directly only when confident; otherwise the model handles it.
