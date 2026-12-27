@@ -81,6 +81,11 @@ class ActionTests(unittest.TestCase):
             core.process_message("open Safari")
         run.assert_not_called()
 
+    def test_app_name_ignores_spaces_and_case(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "Photo Booth.app").mkdir()
+            self.assertEqual(mac.find_app_name("photobooth", (folder,)), "Photo Booth")
+
     def test_bad_app_name_is_refused(self):
         with self.assertRaises(ValueError):
             mac.open_app("../evil")

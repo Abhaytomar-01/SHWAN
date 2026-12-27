@@ -24,9 +24,24 @@ def _run(command):
     subprocess.run(command, check=True, capture_output=True, timeout=30)
 
 
+APP_FOLDERS = ("/Applications", "/System/Applications",
+               "/System/Applications/Utilities")
+
+
+def find_app_name(name, folders=APP_FOLDERS):
+    """Match "photobooth" to the installed "Photo Booth"."""
+    wanted = name.replace(" ", "").casefold()
+    for folder in folders:
+        for app in Path(folder).glob("*.app"):
+            if app.stem.replace(" ", "").casefold() == wanted:
+                return app.stem
+    return name
+
+
 def open_app(name):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .+&'-]{0,60}", name):
         raise ValueError("Invalid application name.")
+    name = find_app_name(name)
     _run(["open", "-a", name])
     return {"opened": name}
 

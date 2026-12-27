@@ -1016,10 +1016,25 @@ def control_memories(message):
     return True
 
 
-def capture_memories(message):
-    """Propose facts and save only the ones the user approves.
+# Proposals the user rejected in this session are not offered again.
+rejected_proposals = set()
 
-    Returns True if the message was handled here.
+
+def approved(prompt):
+    """Anything except a clear yes, including Ctrl+C or Ctrl+D, means no."""
+
+    try:
+        return input(f"{prompt} [y/N] ").strip().lower() in ("y", "yes")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+
+
+def capture_memories(message):
+    """Propose facts. Save or replace only what the user approves.
+
+    Returns True only if something was saved, so that a message with
+    rejected proposals still gets a normal reply.
     """
 
     if not should_propose(message):
@@ -1027,34 +1042,51 @@ def capture_memories(message):
 
     try:
         facts = propose_facts(OllamaClient(model=CHAT_MODEL), message)
-        records = get_structured_memories()
     except Exception as error:
         print(f"[Memory proposal failed: {type(error).__name__}]")
         return False
 
-    facts = [fact for fact in facts if not is_saved(fact, records)]
+    saved = False
 
     for fact in facts:
-        print(f"\nRemember this? {fact['attribute']}: {fact['value']}")
-
-        if input("[y/N] ").strip().lower() != "y":
-            print("Not saved.")
-            continue
-
-        clashes = conflicts(fact, records)
-
-        if clashes:
-            old_values = ", ".join(r["value"] for r in clashes)
-            if input(f"Replace {old_values} with {fact['value']}? [y/N] ").strip().lower() != "y":
-                print("Kept the old one.")
-                continue
-
-        status = (
-            temporary_status(message)
-            if fact["type"] == "temporary" else "current"
-        )
+        key = (fact["attribute"], fact["value"].casefold())
 
         try:
+            records = current_records()
+
+            if key in rejected_proposals or is_saved(fact, records):
+                continue
+
+            print()
+
+            if not approved(f"Remember this? {fact['attribute']}: {fact['value']}"):
+                rejected_proposals.add(key)
+                print("Not saved.")
+                continue
+
+            # Ask about old facts. Nothing is changed without a yes.
+            to_replace = []
+            clashes = conflicts(fact, records)
+
+            if clashes:
+                old_values = ", ".join(r["value"] for r in clashes)
+
+                if not approved(f"Replace {old_values} with {fact['value']}?"):
+                    print("Kept the old one. The new one was not saved.")
+                    continue
+
+                to_replace = clashes
+
+            else:
+                for old in replaced_by(fact, records, message):
+                    if approved(f"Have you stopped learning {old['value']}?"):
+                        to_replace.append(old)
+
+            status = (
+                temporary_status(message)
+                if fact["type"] == "temporary" else "current"
+            )
+
             try:
                 embedding = generate_embedding(fact["quote"], purpose="document")
             except Exception:
@@ -1071,27 +1103,25 @@ def capture_memories(message):
                 value=fact["value"],
                 source="user_chat"
             )
+            saved = True
             print("Saved.")
 
-            for old in clashes:
+            # Old facts are kept as history.
+            for old in to_replace:
                 set_status(old, "past")
-
-            # Kept as history, but no longer treated as current.
-            for old in replaced_by(fact, records, message):
-                set_status(old, "past")
-                print(f"No longer current: learning {old['value']}")
+                print(f"No longer current: {old['value']}")
 
         except Exception as error:
             print(f"Could not save: {type(error).__name__}")
 
-    return bool(facts)
+    return saved
 
 
 def answer_from_facts(question):
     """Answer directly from stored attributes. Returns True if answered."""
 
     try:
-        matches = recall(question, get_structured_memories())
+        matches = recall(question, current_records())
     except Exception as error:
         print(f"[Memory lookup failed: {type(error).__name__}]")
         return False

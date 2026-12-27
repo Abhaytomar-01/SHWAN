@@ -81,20 +81,33 @@ def is_saved(fact, records):
     )
 
 
+ASKING = re.compile(
+    r"\s*(?:hey |hi |so |and )?(?:what|which|who|am i|tell me|list|show|remind me (?:what|which)|"
+    r"do you (?:know|remember)|can you tell|mera|meri)\b")
+# These ask for advice, so the model should answer, not a lookup.
+ADVICE = re.compile(r"\b(should|next|how|why|recommend|suggest|best)\b")
+
+
 def recall(question, records):
     """Exact attribute lookup. Returns every match, so conflicts are not guessed."""
-    q = question.casefold().replace("favorite", "favourite")
-    if not re.search(r"\b(i|my)\b", q) or not re.match(r"\s*(what|who|which|tell me|list|show)\b", q):
+    q = question.casefold().replace("favorite", "favourite").replace("’", "'")
+    if (not re.search(r"\b(i|i'm|my|me|mera|meri)\b", q)
+            or not ASKING.match(q) or ADVICE.search(q)):
         return []
+    everything = bool(re.search(r"\b(about me|remember about|know about me)\b", q))
     matches = []
     for record in records:
         attribute = record.get("attribute")
         if not attribute or not is_current(record):
             continue
         pattern = RECALL_WORDS.get(attribute)
-        if pattern is None and attribute.startswith("favourite "):
-            pattern = re.escape(attribute)
-        if pattern and re.search(rf"\b(?:{pattern})\b", q):
+        if attribute == "name":
+            pattern = r"my name|who am i|mera na+m"
+        elif attribute == "likes":
+            pattern = r"(?:do|what) i like|my likes"
+        elif attribute.startswith("favourite "):
+            pattern = re.escape(attribute).replace("favourite", "(?:favourite|fav)")
+        if everything or (pattern and re.search(rf"\b(?:{pattern})\b", q)):
             matches.append(record)
     return matches
 
