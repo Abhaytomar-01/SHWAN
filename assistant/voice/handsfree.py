@@ -13,7 +13,7 @@ from assistant.voice_language import reply_language
 RATE = 16000
 BLOCK = 320  # 20 ms
 WAKE = re.compile(
-    r"^\s*(?:(?:hey|hi|hello)[\s,!.:-]+(?:shwan|shawan|shawn|schwan|shan|xuan|shuan|schwann|swan)"
+    r"^\s*(?:(?:hey|hi|hello|hai)[\s,!.:-]+(?:shwan|shawan|shawn|schwan|shan|xuan|shuan|schwann|swan)"
     r"|listen)\b[\s,!.:;-]*", re.IGNORECASE
 )
 SLEEP = re.compile(
@@ -25,7 +25,12 @@ SLEEP = re.compile(
 def wake_command(text):
     """Return the words after a wake phrase, or None if no phrase matched."""
     match = WAKE.match(text)
-    return text[match.end():].strip() if match else None
+    if not match:
+        return None
+    rest = text[match.end():].strip()
+    if re.fullmatch(r"(?:listen[\s,!.:;-]*)+", rest, flags=re.IGNORECASE):
+        return ""
+    return rest
 
 
 def is_sleep(text):
@@ -37,7 +42,27 @@ def loud_enough(data, threshold):
     return bool(samples) and sum(x * x for x in samples) >= len(samples) * threshold**2
 
 
-def record_utterance(*, wait_seconds, stream_factory=None, threshold=None, silence_seconds=None):
+class AdaptiveGate:
+    """Estimate the quiet-room level from recent non-speech blocks."""
+
+    def __init__(self):
+        self.levels = deque([45.0] * 15, maxlen=100)
+
+    def threshold(self):
+        levels = sorted(self.levels)
+        floor = levels[len(levels) // 5]
+        return max(180.0, floor * 3.0 + 70.0)
+
+    def observe_quiet(self, level):
+        self.levels.append(level)
+
+
+def block_level(data):
+    samples = array("h", data)
+    return (sum(x * x for x in samples) / len(samples)) ** 0.5 if samples else 0.0
+
+
+def record_utterance(*, wait_seconds, stream_factory=None, threshold=None, silence_seconds=None, min_voiced_blocks=4):
     """Capture one utterance after speech starts, ending after a quiet gap.
 
     Returns PCM bytes, or None when no speech starts before the timeout.
@@ -53,18 +78,19 @@ def record_utterance(*, wait_seconds, stream_factory=None, threshold=None, silen
             lambda: sd.RawInputStream(**options)
         )
     block_size = round(rate * BLOCK / RATE)
-    if threshold is None:
-        threshold = int(os.environ.get("SHWAN_VAD_THRESHOLD", "450"))
-    if threshold <= 0:
+    if threshold is None and os.environ.get("SHWAN_VAD_THRESHOLD"):
+        threshold = int(os.environ["SHWAN_VAD_THRESHOLD"])
+    if threshold is not None and threshold <= 0:
         raise ValueError("SHWAN_VAD_THRESHOLD must be positive")
     if silence_seconds is None:
-        silence_seconds = float(os.environ.get("SHWAN_END_SILENCE_SECONDS", "2.2"))
+        silence_seconds = float(os.environ.get("SHWAN_END_SILENCE_SECONDS", "2.8"))
     if not 0.3 <= silence_seconds <= 10:
         raise ValueError("SHWAN_END_SILENCE_SECONDS must be between 0.3 and 10")
     quiet_blocks = max(1, int(silence_seconds * rate / block_size))
-    preroll = deque(maxlen=20)
+    preroll = deque(maxlen=30)
+    gate = AdaptiveGate()
     chunks = []
-    quiet = voiced = 0
+    quiet = voiced = consecutive = 0
     with stream_factory(samplerate=rate, channels=1, dtype="int16",
                         blocksize=block_size, **device_options) as stream:
         elapsed = 0
@@ -72,30 +98,42 @@ def record_utterance(*, wait_seconds, stream_factory=None, threshold=None, silen
             data, _overflow = stream.read(block_size)
             elapsed += 1
             data = bytes(data)
-            active = loud_enough(data, threshold)
+            level = block_level(data)
+            gate_level = threshold if threshold is not None else gate.threshold()
+            active = level >= gate_level
             preroll.append(data)
             if not chunks:
-                if not active:
+                if active:
+                    consecutive += 1
+                else:
+                    consecutive = 0
+                    if threshold is None:
+                        gate.observe_quiet(level)
+                if consecutive < 2:
                     if elapsed >= max(1, int(wait_seconds * rate / block_size)):
                         return None
                     continue
                 chunks.extend(preroll)
-                voiced = 1
+                voiced = consecutive
                 continue
             chunks.append(data)
-            if active:
+            # A slightly lower release threshold preserves quiet word endings.
+            if level >= gate_level * 0.75:
                 voiced += 1
                 quiet = 0
             else:
                 quiet += 1
-            if quiet >= quiet_blocks or len(chunks) >= 2250:
+            if quiet >= quiet_blocks or len(chunks) >= 1500:
                 break
-    if voiced < 6:
+    if voiced < min_voiced_blocks:
         return None
     return devices.resample_pcm(b"".join(chunks), rate, RATE)
 
 
-def transcribe_pcm(pcm, language):
+def transcribe_pcm(pcm, language, *, wake=False):
+    from .vad import contains_speech
+    if not contains_speech(pcm):
+        return ""
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "turn.wav"
         with wave.open(str(path), "wb") as file:
@@ -111,17 +149,27 @@ def run(handle, is_exit, speaker, language):
     active = False
     print('Hands-free voice mode. Say "hey Shwan", "hi Shwan", or "listen".')
     print('Say "stop listening" or "go to sleep" to end the conversation.')
+    print('Say "stop Shwan" or "stop speaking" to interrupt a reply.')
     print("Press Ctrl+C to leave hands-free mode.")
     try:
         while True:
-            pcm = record_utterance(wait_seconds=18 if active else 4)
+            if active:
+                pcm = record_utterance(wait_seconds=18)
+            else:
+                wake_threshold = (int(os.environ["SHWAN_WAKE_THRESHOLD"])
+                                  if os.environ.get("SHWAN_WAKE_THRESHOLD") else None)
+                wake_silence = float(os.environ.get("SHWAN_WAKE_SILENCE_SECONDS", "2.4"))
+                pcm = record_utterance(wait_seconds=60, threshold=wake_threshold,
+                                       silence_seconds=wake_silence, min_voiced_blocks=4)
             if pcm is None:
                 if active:
                     active = False
                     print("[SHWAN sleeping]")
                 continue
             # Wake phrases are English even when the conversation is in Hindi.
-            text = transcribe_pcm(pcm, language if active else "en").strip()
+            if not active:
+                print("[Checking wake phrase]")
+            text = transcribe_pcm(pcm, language if active else "en", wake=not active).strip()
             if not text:
                 continue
             if not active:
@@ -152,7 +200,11 @@ def run(handle, is_exit, speaker, language):
                 print(f"\nSHWAN: {reply}\n")
                 if speaker:
                     try:
-                        speaker.speak(reply, language=reply_language(reply, language))
+                        stopped = speaker.speak(
+                            reply, language=reply_language(reply, language), interruptible=True
+                        )
+                        if stopped:
+                            print("[Speech interrupted. Please say your next request.]")
                     except Exception as error:
                         from assistant.development import record_event
                         record_event("speech_output_error")

@@ -1,0 +1,175 @@
+"""Sequential local Ollama model routing and lifecycle management."""
+from contextlib import contextmanager
+from contextvars import ContextVar
+import json
+import os
+import re
+import threading
+import time
+import urllib.request
+
+_turn_model = ContextVar("shwan_turn_model", default=None)
+_override = None
+_lock = threading.RLock()
+_last_model = None
+
+
+def routing_enabled():
+    default = "off" if os.environ.get("SHWAN_CHAT_MODEL") else "on"
+    return os.environ.get("SHWAN_ROUTING", default).casefold() not in ("off", "0", "false")
+
+
+def model_roles():
+    roles = {
+        "fast": os.environ.get("SHWAN_FAST_MODEL", "").strip() or "llama3.2:3b",
+        "heavy": os.environ.get("SHWAN_HEAVY_MODEL", "").strip() or
+                 os.environ.get("SHWAN_GEMMA_MODEL", "").strip() or "gemma4:12b",
+        "reasoning": os.environ.get("SHWAN_REASONING_MODEL", "").strip() or "qwen3:8b",
+    }
+    code = os.environ.get("SHWAN_CODE_MODEL", "").strip()
+    if code:
+        roles["code"] = code
+    return {role: model.strip() for role, model in roles.items() if model.strip()}
+
+
+def choose_role(text):
+    """A cheap heuristic; it does not load a model just to classify a turn."""
+    q = text.casefold()
+    if (re.search(r"\b(debug|debugging|refactor|implement|write code|fix (?:the |this )?code|"
+                  r"build (?:a |an )?(?:app|program)|write (?:a |an )?(?:python|javascript|"
+                  r"typescript|rust)|unit tests?)\b", q)):
+        return "code" if "code" in model_roles() else "heavy"
+    if (len(q.split()) >= 65 or
+        re.search(r"\b(analy[sz]e|analysis|reason through|think deeply|"
+                  r"architecture|research|multi.step|prove|calculate|"
+                  r"step.by.step|plan a|plan the)\b", q) or
+        re.search(r"\b(first|then)\b.*\b(then|finally|after that)\b", q)):
+        return "heavy"
+    return "fast"
+
+
+def model_command(text):
+    """Handle explicit model selection commands without invoking a model."""
+    global _override
+    q = text.strip().casefold()
+    if q == "/model" or q == "/model status":
+        state = "disabled" if not routing_enabled() else ("automatic" if _override is None else _override)
+        return "Model routing is " + state + (
+            ". " + ", ".join(f"{k}: {v}" for k, v in model_roles().items()) + "."
+        )
+    unload = re.fullmatch(r"/model unload (fast|heavy|gemma|reasoning|qwen|code|all)", q)
+    if not unload:
+        unload = re.fullmatch(r"unload (?:the )?(fast|heavy|gemma|reasoning|qwen|code) model[.!]?", q)
+    if unload:
+        role = {"gemma": "heavy", "qwen": "reasoning"}.get(unload.group(1), unload.group(1))
+        roles = model_roles()
+        if role != "all" and role not in roles:
+            return f"The {role} model is not configured."
+        names = set(roles.values()) if role == "all" else {roles[role]}
+        with _lock:
+            for name in _running("http://127.0.0.1:11434"):
+                if _canonical(name) in {_canonical(n) for n in names}:
+                    _unload("http://127.0.0.1:11434", name)
+        return f"Requested unloading of the {role} model."
+    match = re.fullmatch(r"/model(?:\s+use)?\s+(auto|fast|heavy|gemma|reasoning|qwen|code)", q)
+    if not match:
+        match = re.fullmatch(r"(?:use|switch to) (?:the )?(fast|heavy|gemma|reasoning|qwen|code|automatic) model[.!]?", q)
+    if match:
+        if not routing_enabled():
+            return "Model routing is disabled for this session."
+        role = {"gemma": "heavy", "qwen": "reasoning"}.get(match.group(1), match.group(1))
+        role = "auto" if role == "automatic" else role
+        if role != "auto" and role not in model_roles():
+            return f"The {role} model is not configured."
+        _override = None if role == "auto" else role
+        return "Automatic model routing enabled." if _override is None else f"Using the {role} model."
+    return None
+
+
+@contextmanager
+def model_turn(text):
+    if not routing_enabled():
+        yield
+        return
+    roles = model_roles()
+    role = _override or choose_role(text)
+    token = _turn_model.set((role, roles[role]))
+    try:
+        yield
+    finally:
+        _turn_model.reset(token)
+
+
+def current_chat_model(default):
+    selected = _turn_model.get() if routing_enabled() else None
+    return selected[1] if selected else default
+
+
+def prepare_chat(payload):
+    """Keep Qwen's optional thinking output off unless explicitly requested."""
+    payload = dict(payload)
+    if payload.get("model", "").rsplit("/", 1)[-1].casefold().startswith("qwen3"):
+        payload["think"] = os.environ.get("SHWAN_QWEN_THINK", "off").casefold() in (
+            "on", "1", "true"
+        )
+    return payload
+
+
+def escalate_to_heavy():
+    selected = _turn_model.get()
+    roles = model_roles()
+    if not selected or selected[0] != "fast" or "heavy" not in roles:
+        return False
+    _turn_model.set(("heavy", roles["heavy"]))
+    return True
+
+
+def _canonical(name):
+    last = name.rsplit("/", 1)[-1]
+    return name if ":" in last else name + ":latest"
+
+
+def _control(base_url, endpoint, payload=None):
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(
+        base_url.rstrip("/") + endpoint, data=data,
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _running(base_url):
+    data = _control(base_url, "/api/ps")
+    return [item.get("model") or item.get("name") for item in data.get("models", [])
+            if item.get("model") or item.get("name")]
+
+
+def _unload(base_url, name):
+    _control(base_url, "/api/generate", {
+        "model": name, "keep_alive": 0, "stream": False,
+    })
+    deadline = time.monotonic() + 30
+    while any(_canonical(m) == _canonical(name) for m in _running(base_url)):
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Ollama did not unload {name}; next model was not started.")
+        time.sleep(0.2)
+
+
+def managed_request(base_url, model, send):
+    """Serialize SHWAN requests and unload other configured models first."""
+    global _last_model
+    if not routing_enabled():
+        return send()
+    configured = {_canonical(m) for m in model_roles().values()}
+    configured.add(_canonical(os.environ.get("SHWAN_EMBED_MODEL", "nomic-embed-text")))
+    configured.add(_canonical(model))
+    with _lock:
+        for loaded in _running(base_url):
+            if _canonical(loaded) in configured and _canonical(loaded) != _canonical(model):
+                print(f"[SHWAN unloading model: {loaded}]")
+                _unload(base_url, loaded)
+        if _last_model != model:
+            print(f"[SHWAN using model: {model}]")
+            _last_model = model
+        return send()

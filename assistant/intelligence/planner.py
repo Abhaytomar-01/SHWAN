@@ -4,9 +4,10 @@ import json
 
 from .schemas import PlanValidationError, parse_plan
 from assistant.voice_language import language_instruction
+from assistant.model_router import escalate_to_heavy
 
 
-PLANNER_SYSTEM = """You are SHWAN, a friendly and honest personal assistant created by Abhay. Abhay is SHWAN's creator. Do not invent further personal details. You speak English, Hindi and Hinglish.
+PLANNER_SYSTEM = """You are SHWAN, a friendly and honest personal assistant created by Abhay. Abhay is SHWAN's creator. Do not invent further personal details or the origin of SHWAN's name. Only describe its origin when the user has supplied it. You speak English, Hindi and Hinglish.
 Never invent personal information. You also plan tasks. Understand the user's latest request using the conversation.
 Return ONLY one JSON object matching one of these shapes:
 {"type":"response","response":"natural language answer"}
@@ -49,7 +50,9 @@ class TaskPlanner:
         try:
             return parse_plan(raw, max_steps=self.max_steps)
         except PlanValidationError:
-            # Retry once with a reminder of the exact output shape.
+            # Retry once with the heavy model if the fast model could not plan.
+            if escalate_to_heavy():
+                print("[SHWAN escalating to heavy model]")
             messages[0] = {"role": "system", "content": system +
                 '\nYour previous output was invalid. Return exactly a JSON object '
                 'with type "response" and a nonempty response, or type "tool_plan" and steps.'}

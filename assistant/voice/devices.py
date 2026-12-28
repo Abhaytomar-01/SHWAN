@@ -80,4 +80,4 @@ def resample_pcm(pcm, source_rate, target_rate):
 
 def settle_audio():
     # Give Core Audio time to release the output stream before reopening input.
-    time.sleep(0.25)
+    time.sleep(0.65)

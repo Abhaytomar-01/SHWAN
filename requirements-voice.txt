@@ -1,3 +1,4 @@
 -r requirements.txt
 sounddevice
+webrtcvad-wheels
 kokoro-mlx==0.1.4

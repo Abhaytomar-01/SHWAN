@@ -5,6 +5,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 from assistant.model_settings import get_chat_model
+from assistant.model_router import current_chat_model, managed_request, routing_enabled, prepare_chat
 
 
 class OllamaClient:
@@ -33,6 +34,16 @@ class OllamaClient:
         self.timeout = timeout
 
     def request(self, endpoint, payload):
+        if endpoint == "/api/chat" and routing_enabled():
+            payload = dict(payload)
+            payload["model"] = current_chat_model(payload["model"])
+            payload["keep_alive"] = "2m"
+            payload = prepare_chat(payload)
+            return managed_request(self.base_url, payload["model"],
+                                   lambda: self._request_raw(endpoint, payload))
+        return self._request_raw(endpoint, payload)
+
+    def _request_raw(self, endpoint, payload):
         if endpoint not in ("/api/chat",):
             raise ValueError("Unsupported Ollama endpoint.")
         data = json.dumps(payload, allow_nan=False).encode("utf-8")

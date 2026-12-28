@@ -8,6 +8,7 @@ import re
 from .control import is_current
 from .normalization import normalize_text
 from .importance import prioritize_facts
+from .statements import explicit_user_name
 
 TYPES = {"personal", "preference", "goal", "project", "learning", "temporary"}
 ATTRIBUTE_ALIASES = {"studying": "learning", "study": "learning",
@@ -63,6 +64,10 @@ def propose_facts(client, message, limit=5):
         value, quote = value.strip(), quote.strip()
         attribute = normalize_text(attribute).replace("favorite", "favourite")
         attribute = ATTRIBUTE_ALIASES.get(attribute, attribute)
+        if attribute == "name":
+            declared_name = explicit_user_name(message)
+            if not declared_name or value.casefold() != declared_name.casefold():
+                continue
         if (kind not in TYPES or len(attribute) > 40 or len(value) > 100
                 or quote.casefold() not in source or value.casefold() not in quote.casefold()):
             continue

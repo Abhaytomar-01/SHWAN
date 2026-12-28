@@ -1,5 +1,6 @@
 
 import json
+import os
 import time
 import urllib.request
 import urllib.error
@@ -21,6 +22,10 @@ from memory.database import (
     get_memory_history
 )
 from assistant.core import SHWANCore
+from assistant.note_commands import note_command
+from assistant.model_router import (
+    current_chat_model, managed_request, model_command, model_turn, routing_enabled, prepare_chat,
+)
 from assistant.development import (
     create_proposal, development_request, record_event, source_for_feedback,
 )
@@ -32,6 +37,10 @@ from memory.v2.control import (
     is_current, temporary_status, forget_target, finished_target, mentions, conflicts
 )
 from memory.v2.extraction import extract_facts
+from memory.v2.statements import (
+    ORIGIN_ATTRIBUTE, asks_naming_origin, is_origin_followup, naming_origin, origin_reply,
+    relationship_answer, relationship_statement,
+)
 from memory.v2.retrieval import retrieve
 
 
@@ -40,7 +49,7 @@ from memory.v2.retrieval import retrieve
 # =====================================
 
 CHAT_MODEL = get_chat_model()
-EMBED_MODEL = "nomic-embed-text"
+EMBED_MODEL = os.environ.get("SHWAN_EMBED_MODEL", "nomic-embed-text")
 
 OLLAMA_URL = "http://127.0.0.1:11434"
 
@@ -74,6 +83,19 @@ You should:
 # =====================================
 
 def ollama_request(endpoint, payload):
+    if routing_enabled() and endpoint in ("/api/chat", "/api/embed") and "model" in payload:
+        payload = dict(payload)
+        if endpoint == "/api/chat":
+            payload["model"] = current_chat_model(payload["model"])
+        payload["keep_alive"] = "2m"
+        if endpoint == "/api/chat":
+            payload = prepare_chat(payload)
+        return managed_request(OLLAMA_URL, payload["model"],
+                               lambda: _ollama_request_raw(endpoint, payload))
+    return _ollama_request_raw(endpoint, payload)
+
+
+def _ollama_request_raw(endpoint, payload):
 
     data = json.dumps(payload).encode("utf-8")
 
@@ -1523,6 +1545,9 @@ remember: <information>  Save or update a memory
 /search <query>          Search memories semantically
 /history <id>            Display previous versions of a memory
 /delete <id>             Delete a memory
+/model                   Show model routing
+/model use auto|fast|heavy|code  Select a route
+/model unload fast|heavy|code|all  Unload a model
 /develop <feedback>      Draft a review-only development proposal
 /voice                   Hands-free voice mode
 /ptt                     Push-to-talk voice mode
@@ -1536,6 +1561,98 @@ remember: <information>  Save or update a memory
 # =====================================
 
 def handle_message(core, messages, user_input, *, reply_language=None):
+    try:
+        command = model_command(user_input)
+    except Exception as error:
+        return f"Could not manage models: {type(error).__name__}: {error}"
+    if command is not None:
+        return command
+    with model_turn(user_input):
+        return _handle_message(core, messages, user_input, reply_language=reply_language)
+
+
+def _handle_message(core, messages, user_input, *, reply_language=None):
+    def remember_origin_exchange(reply):
+        messages.extend([
+            {"role": "user", "content": user_input},
+            {"role": "assistant", "content": reply},
+        ])
+        return reply
+
+    note = note_command(user_input)
+    if (note is None and messages and messages[-1].get("role") == "assistant"
+            and messages[-1].get("content") == "What should I write in TextEdit?"):
+        note = ("write_note", {"text": user_input})
+    if note:
+        tool_name, arguments = note
+        if tool_name == "need_text":
+            return remember_origin_exchange("What should I write in TextEdit?")
+        result = core.execute_tool(tool_name, arguments)
+        reply = ("Created a new TextEdit document." if tool_name == "write_note"
+                 else "Opened TextEdit.") if result.success else result.message
+        return remember_origin_exchange(reply)
+
+    # Resolve relationship questions from the saved statements themselves.
+    # This avoids loading an embedding model or paraphrasing user text as SHWAN's.
+    if re.match(r"\s*(?:who (?:is|was)|what(?:'s| is) (?:my|the name of my))\b",
+                user_input.replace("’", "'"), re.I):
+        try:
+            relationship_reply = relationship_answer(user_input, current_records())
+            if relationship_reply is not None:
+                return remember_origin_exchange(relationship_reply)
+        except Exception as error:
+            print(f"[Relationship lookup failed: {type(error).__name__}]")
+
+    relationship = relationship_statement(user_input)
+    if relationship:
+        kind, name = relationship
+        attribute = f"{kind} name"
+        try:
+            existing = [r for r in current_records() if r.get("attribute") == attribute]
+            if any((r.get("value") or "").casefold() == name.casefold() for r in existing):
+                return remember_origin_exchange(f"I already remember your {kind}'s name.")
+            if existing:
+                return f"I have a different name saved for your {kind}. Please review /structured."
+            save_memory(
+                "personal", user_input, embedding=None, memory_type="personal",
+                subject=kind, status="current", attribute=attribute, value=name,
+                source="user_chat",
+            )
+            return remember_origin_exchange(f"I'll remember your {kind}'s name is {name}.")
+        except Exception as error:
+            print(f"[Relationship detail could not be saved: {type(error).__name__}]")
+            return "I couldn't save that relationship detail."
+
+    origin = naming_origin(user_input)
+    if origin:
+        try:
+            existing = [r for r in current_records() if r.get("attribute") == ORIGIN_ATTRIBUTE]
+            if any((r.get("value") or "").casefold() == origin.casefold() for r in existing):
+                return remember_origin_exchange("I already remember that naming detail.")
+            if existing:
+                return "I have a different naming detail saved. Please review it in /structured."
+            save_memory(
+                "general", f"I named you {origin}", embedding=None,
+                memory_type="personal", subject="SHWAN", status="current",
+                attribute=ORIGIN_ATTRIBUTE, value=origin, source="user_chat",
+            )
+            return remember_origin_exchange("I'll remember that detail about my name.")
+        except Exception as error:
+            print(f"[Naming detail could not be saved: {type(error).__name__}]")
+            return "I couldn't save that naming detail."
+
+    if asks_naming_origin(user_input) or is_origin_followup(user_input, messages):
+        try:
+            records = [r for r in current_records() if r.get("attribute") == ORIGIN_ATTRIBUTE]
+        except Exception as error:
+            print(f"[Naming detail lookup failed: {type(error).__name__}]")
+            return "I couldn't check my saved naming details."
+        if len(records) == 1:
+            return remember_origin_exchange(origin_reply(records[0]["value"]))
+        if len(records) > 1:
+            return "I have conflicting naming details. Please review /structured."
+        return remember_origin_exchange("I don't know the story behind my name yet.")
+
     """Run one request. Returns the reply text, or None if already handled.
 
     Memory prompts and action approvals are asked on screen and typed.

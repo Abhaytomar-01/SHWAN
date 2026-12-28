@@ -19,6 +19,14 @@ REMINDER_SCRIPT = """on run argv
     end tell
 end run"""
 
+NOTE_SCRIPT = """on run argv
+    set noteText to item 1 of argv
+    tell application "TextEdit"
+        activate
+        make new document with properties {text:noteText}
+    end tell
+end run"""
+
 
 def _run(command):
     subprocess.run(command, check=True, capture_output=True, timeout=30)
@@ -41,9 +49,20 @@ def find_app_name(name, folders=APP_FOLDERS):
 def open_app(name):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .+&'-]{0,60}", name):
         raise ValueError("Invalid application name.")
+    name = {"notepad": "TextEdit", "text editor": "TextEdit"}.get(
+        name.casefold(), name
+    )
     name = find_app_name(name)
     _run(["open", "-a", name])
     return {"opened": name}
+
+
+def write_note(text):
+    """Create a new, unsaved TextEdit document with the supplied text."""
+    if not isinstance(text, str) or not text.strip() or len(text) > 10000:
+        raise ValueError("Provide between 1 and 10000 characters of note text.")
+    _run(["osascript", "-e", NOTE_SCRIPT, text])
+    return {"created": "TextEdit", "characters": len(text)}
 
 
 def search_files(query, home=None):
@@ -78,6 +97,8 @@ def register_mac_tools(registry):
     for name, description, handler, properties, required in (
         ("open_app", "Open an application on this Mac by name.", open_app,
          {"name": text}, ["name"]),
+        ("write_note", "Create a new unsaved TextEdit document with the supplied text.",
+         write_note, {"text": text}, ["text"]),
         ("search_files", "Find files by name in Desktop, Documents and Downloads.",
          search_files, {"query": text}, ["query"]),
         ("set_reminder", "Create a reminder. minutes is how long from now; 0 means no alert time.",
