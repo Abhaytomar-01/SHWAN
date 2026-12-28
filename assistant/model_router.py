@@ -9,9 +9,35 @@ import time
 import urllib.request
 
 _turn_model = ContextVar("shwan_turn_model", default=None)
+_turn_category = ContextVar("shwan_turn_category", default=None)
 _override = None
 _lock = threading.RLock()
 _last_model = None
+_recent_failures = {}
+FAILURE_WINDOW_SECONDS = 300
+
+
+def _category(text):
+    q = text.casefold()
+    if re.search(r"\b(code|python|debug|implement|refactor|programming)\b", q):
+        return "code"
+    if re.search(r"\b(open|launch|create|write|set|schedule|remind|plan)\b", q):
+        return "task"
+    return "conversation"
+
+
+def record_turn_outcome(success):
+    """Adapt within this process only; explicit model choices remain in control."""
+    selected, category = _turn_model.get(), _turn_category.get()
+    if not selected or selected[0] != "fast" or not category:
+        return
+    with _lock:
+        if success:
+            _recent_failures.pop(category, None)
+        else:
+            count, when = _recent_failures.get(category, (0, 0))
+            now = time.monotonic()
+            _recent_failures[category] = (count + 1 if now - when < FAILURE_WINDOW_SECONDS else 1, now)
 
 
 def routing_enabled():
@@ -92,11 +118,18 @@ def model_turn(text):
         yield
         return
     roles = model_roles()
+    category = _category(text)
     role = _override or choose_role(text)
+    with _lock:
+        count, when = _recent_failures.get(category, (0, 0))
+        if _override is None and role == "fast" and count >= 2 and time.monotonic() - when < FAILURE_WINDOW_SECONDS:
+            role = "heavy"
     token = _turn_model.set((role, roles[role]))
+    category_token = _turn_category.set(category)
     try:
         yield
     finally:
+        _turn_category.reset(category_token)
         _turn_model.reset(token)
 
 

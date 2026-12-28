@@ -14,9 +14,9 @@ TYPES = {"personal", "preference", "goal", "project", "learning", "temporary"}
 ATTRIBUTE_ALIASES = {"studying": "learning", "study": "learning",
                      "building": "project", "working on": "project"}
 RECALL_WORDS = {
-    "learning": r"learning|studying|study",
-    "project": r"project|projects|building|working on",
-    "goal": r"goal|goals",
+    "learning": r"learning|studying|study|studies|learning about|taking a course",
+    "project": r"project|projects|building|working on|developing|creating",
+    "goal": r"goal|goals|aim|aims|aiming for|trying to achieve|hoping to achieve|objective",
     "name": r"my name|who am i",
 }
 

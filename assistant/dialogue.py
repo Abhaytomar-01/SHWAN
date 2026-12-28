@@ -3,7 +3,7 @@ from difflib import SequenceMatcher
 import re
 
 from assistant.voice_language import language_instruction
-from assistant.model_router import escalate_to_heavy
+from assistant.model_router import escalate_to_heavy, record_turn_outcome
 
 
 def is_correction(text):
@@ -54,6 +54,7 @@ def answer(client, history, text, *, reply_language=None):
     messages = [{"role": "system", "content": system}] + turns
     reply = client.chat_text(messages).strip()
     if not reply or _repeats(reply, previous) or (is_correction(text) and reply.endswith("?")):
+        record_turn_outcome(False)
         if escalate_to_heavy():
             print("[SHWAN escalating conversation to heavy model]")
         messages[0] = {"role": "system", "content": system +
@@ -62,4 +63,5 @@ def answer(client, history, text, *, reply_language=None):
         reply = client.chat_text(messages).strip()
     if not reply or _repeats(reply, previous) or (is_correction(text) and reply.endswith("?")):
         return "Sorry, I got stuck repeating myself. I'll drop that question and follow your lead."
+    record_turn_outcome(True)
     return reply

@@ -19,26 +19,37 @@ def _ensure_table(connection):
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             completed_at TEXT,
-            due_date TEXT
+            due_date TEXT,
+            recurrence TEXT,
+            next_task_id INTEGER
         )
     """)
     columns = {row[1] for row in connection.execute("PRAGMA table_info(tasks)")}
     if "due_date" not in columns:
         connection.execute("ALTER TABLE tasks ADD COLUMN due_date TEXT")
+    if "recurrence" not in columns:
+        connection.execute("ALTER TABLE tasks ADD COLUMN recurrence TEXT")
+    if "next_task_id" not in columns:
+        connection.execute("ALTER TABLE tasks ADD COLUMN next_task_id INTEGER")
 
 
-def add_task(text, due_date=None):
+def add_task(text, due_date=None, recurrence=None):
     text = text.strip()
     if not text or len(text) > 1000:
         raise ValueError("Task text must contain 1 to 1000 characters.")
     if due_date is not None:
         due_date = date.fromisoformat(due_date).isoformat()
+    if recurrence not in (None, "daily", "weekly"):
+        raise ValueError("Recurrence must be daily or weekly.")
+    if recurrence and not due_date:
+        due_date = date.today().isoformat()
     with closing(connect_db()) as connection, connection:
         _ensure_table(connection)
         now = _now()
         cursor = connection.execute(
-            "INSERT INTO tasks (text, status, created_at, updated_at, due_date) VALUES (?, 'pending', ?, ?, ?)",
-            (encrypt_value(text), now, now, due_date),
+            "INSERT INTO tasks (text, status, created_at, updated_at, due_date, recurrence) "
+            "VALUES (?, 'pending', ?, ?, ?, ?)",
+            (encrypt_value(text), now, now, due_date, recurrence),
         )
         return cursor.lastrowid
 
@@ -49,22 +60,41 @@ def list_tasks(status=None):
     with closing(connect_db()) as connection, connection:
         _ensure_table(connection)
         rows = connection.execute(
-            "SELECT id, text, status, created_at, updated_at, completed_at, due_date FROM tasks"
+            "SELECT id, text, status, created_at, updated_at, completed_at, due_date, recurrence FROM tasks"
             + (" WHERE status = ?" if status else "") + " ORDER BY id",
             (status,) if status else (),
         ).fetchall()
     return [dict(id=r[0], text=decrypt_value(r[1]), status=r[2], created_at=r[3],
-                 updated_at=r[4], completed_at=r[5], due_date=r[6]) for r in rows]
+                 updated_at=r[4], completed_at=r[5], due_date=r[6], recurrence=r[7]) for r in rows]
 
 
 def finish_task(task_id):
     with closing(connect_db()) as connection, connection:
         _ensure_table(connection)
         now = _now()
+        row = connection.execute(
+            "SELECT text, due_date, recurrence, next_task_id FROM tasks WHERE id = ? AND status = 'pending'",
+            (task_id,),
+        ).fetchone()
+        if row is None:
+            return False
         cursor = connection.execute(
             "UPDATE tasks SET status = 'done', updated_at = ?, completed_at = ? "
             "WHERE id = ? AND status = 'pending'", (now, now, task_id),
         )
+        if cursor.rowcount == 1 and row[2] in ("daily", "weekly") and row[3] is None:
+            interval = timedelta(days=1 if row[2] == "daily" else 7)
+            next_due = date.fromisoformat(row[1]) if row[1] else date.today()
+            next_due += interval
+            while next_due < date.today():
+                next_due += interval
+            next_task = connection.execute(
+                "INSERT INTO tasks (text, status, created_at, updated_at, due_date, recurrence) "
+                "VALUES (?, 'pending', ?, ?, ?, ?)",
+                (row[0], now, now, next_due.isoformat(), row[2]),
+            )
+            connection.execute("UPDATE tasks SET next_task_id = ? WHERE id = ?",
+                               (next_task.lastrowid, task_id))
         return cursor.rowcount == 1
 
 
@@ -91,8 +121,20 @@ def split_due_date(text, today=None):
     return text[:match.start()].strip(), due.isoformat()
 
 
+def split_recurrence(text):
+    match = re.search(r"\s+(?:every (day|week)|daily|weekly)\s*[.!]?$", text, re.I)
+    if not match:
+        return text, None
+    value = match.group(0).strip().rstrip(".!").casefold()
+    return text[:match.start()].strip(), "daily" if value in ("every day", "daily") else "weekly"
+
+
 def parse_command(message):
     text = message.strip().replace("’", "'")
+    if re.fullmatch(r"(?:what(?:'s| is) (?:coming up|due (?:this|next) week)|"
+                    r"list upcoming tasks|show upcoming tasks)[?.!\s]*", text, re.I):
+        q = text.casefold()
+        return "upcoming", "next" if "next week" in q else "week" if "this week" in q else "rolling"
     reopen = re.fullmatch(r"(?:reopen|restore)\s+task\s+(\d+)[.!]?", text, re.I)
     if reopen:
         return "reopen", reopen.group(1)
@@ -121,15 +163,27 @@ def handle_command(message):
     action, detail = command
     if action == "add":
         try:
+            detail, recurrence = split_recurrence(detail)
             text, due = split_due_date(detail)
-            task_id = add_task(text, due)
+            task_id = add_task(text, due, recurrence)
         except ValueError:
             return "Please give the due date as today, tomorrow, or a valid YYYY-MM-DD."
-        return f"Added task {task_id}: {text}" + (f" (due {due})." if due else ".")
+        suffix = ", ".join(part for part in (f"due {due}" if due else "", recurrence or "") if part)
+        return f"Added task {task_id}: {text}" + (f" ({suffix})." if suffix else ".")
     if action == "reopen":
         return (f"Reopened task {detail}." if reopen_task(int(detail))
                 else "That task was not found among completed tasks.")
     pending = list_tasks("pending")
+    if action == "upcoming":
+        today = date.today()
+        start = today + timedelta(days=7 - today.weekday()) if detail == "next" else today
+        end = (start + timedelta(days=6 - start.weekday()) if detail in ("next", "week")
+               else today + timedelta(days=6))
+        matches = sorted((t for t in pending if t["due_date"] and
+                          start.isoformat() <= t["due_date"] <= end.isoformat()),
+                         key=lambda t: (t["due_date"], t["id"]))
+        return ("No tasks are due in that period." if not matches else "Upcoming tasks: " +
+                "; ".join(f"{t['id']}. {t['text']} (due {t['due_date']})" for t in matches) + ".")
     if action in ("today", "overdue"):
         today = date.today().isoformat()
         pending = [t for t in pending if t["due_date"] and

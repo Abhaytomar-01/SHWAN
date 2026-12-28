@@ -38,7 +38,16 @@ def relationship_answer(question, records):
         r")(?:'s name)?|what is the name of my (" + "|".join(RELATIONSHIPS) +
         r"))[?.!\s]*", q, re.I
     )
-    person = re.fullmatch(r"who (?:is|was) ([\w'-]+)[?.!\s]*", q, re.I)
+    if not asked:
+        who_relation = re.fullmatch(r"who (?:is|was) my (" + "|".join(RELATIONSHIPS) +
+                                    r")[?.!\s]*", q, re.I)
+        if who_relation:
+            asked = who_relation
+        else:
+            who_relation = None
+    else:
+        who_relation = None
+    person = re.fullmatch(r"who (?:is|was) ([\w'-]+(?:\s+[\w'-]+){0,3})[?.!\s]*", q, re.I)
     if not asked and not person:
         return None
     pairs = set()
@@ -54,7 +63,8 @@ def relationship_answer(question, records):
             if pair:
                 pairs.add(pair)
     if asked:
-        relationship = (asked.group(1) or asked.group(2)).casefold()
+        relationship = (asked.group(1) if who_relation else
+                        (asked.group(1) or asked.group(2))).casefold()
         names = sorted({name for rel, name in pairs if rel == relationship})
         if len(names) == 1:
             return f"You told me your {relationship}'s name is {names[0]}."

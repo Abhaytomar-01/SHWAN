@@ -5,7 +5,7 @@ import re
 
 from .schemas import PlanValidationError, TaskPlan, parse_plan
 from assistant.voice_language import language_instruction
-from assistant.model_router import escalate_to_heavy
+from assistant.model_router import escalate_to_heavy, record_turn_outcome
 
 
 PLANNER_SYSTEM = """You are SHWAN, a friendly and honest personal assistant created by Abhay. Abhay is SHWAN's creator. Do not invent further personal details or the origin of SHWAN's name. Only describe its origin when the user has supplied it. You speak English, Hindi and Hinglish.
@@ -66,6 +66,7 @@ class TaskPlanner:
         try:
             plan = parse_plan(raw, max_steps=self.max_steps)
         except PlanValidationError:
+            record_turn_outcome(False)
             # Retry once with the heavy model if the fast model could not plan.
             if escalate_to_heavy():
                 print("[SHWAN escalating to heavy model]")

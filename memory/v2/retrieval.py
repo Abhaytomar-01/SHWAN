@@ -13,6 +13,12 @@ ATTRIBUTE_ALIASES = {
 
 def _attribute_hint(query: str) -> str:
     q = normalize_text(query)
+    if re.search(r"\b(?:working on|building|developing|creating)\b", q):
+        return "project"
+    if re.search(r"\b(?:learning|studying|study|studies)\b", q):
+        return "learning"
+    if re.search(r"\b(?:goals?|aims?|objectives?|trying to achieve)\b", q):
+        return "goal"
     for attribute, aliases in ATTRIBUTE_ALIASES.items():
         if any(re.search(rf"\b{re.escape(alias)}\b", q) for alias in aliases):
             return attribute
