@@ -56,6 +56,10 @@ _STATUS_OVERRIDES: dict[str, str] = {
     ExecutionStatus.UNKNOWN_POLICY.value: (
         "The action was blocked by policy. It was not executed."
     ),
+    ExecutionStatus.AUDIT_FAILURE.value: (
+        "The action executed, but mandatory post-execution audit recording failed. "
+        "Reconciliation is required before retrying."
+    ),
 }
 
 # Words that indicate a positive outcome — used to detect false-positive LLM
@@ -409,6 +413,18 @@ class IntelligenceEngine:
     def _result_from_report(self, user_input, plan, report, *, reply_language=None) -> IntelligenceResult:
         records = report.records
         outcome = report.outcome
+
+        if any(r.get("status") == ExecutionStatus.AUDIT_FAILURE.value for r in records):
+            message = _STATUS_OVERRIDES[ExecutionStatus.AUDIT_FAILURE.value]
+            return IntelligenceResult(
+                False,
+                message,
+                "question",
+                plan=plan,
+                execution_records=records,
+                task_id=report.task.task_id,
+                outcome=OutcomeStatus.REQUIRES_USER_INPUT.value,
+            )
 
         if outcome == OutcomeStatus.REQUIRES_USER_INPUT:
             return IntelligenceResult(

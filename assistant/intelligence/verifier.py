@@ -30,6 +30,8 @@ def classify_failure(
         return FailureKind.RESOURCE_LIMIT
     if action_result is not None and not action_result.success:
         status = action_result.status
+        if status == ExecutionStatus.AUDIT_FAILURE:
+            return FailureKind.AUDIT_FAILURE
         if status in (
             ExecutionStatus.NOT_APPROVED,
             ExecutionStatus.NOT_AUTHORIZED,
@@ -74,10 +76,24 @@ class ResultVerifier:
         criteria: str = "",
     ) -> VerificationResult:
         if not action_result.success:
+            if action_result.status == ExecutionStatus.AUDIT_FAILURE:
+                return VerificationResult(
+                    status=OutcomeStatus.UNKNOWN,
+                    message=action_result.message
+                    or "Action executed, but mandatory post-execution audit recording failed.",
+                    evidence={
+                        "execution_status": action_result.status.value,
+                        "handler_invoked": True,
+                        "reconciliation_required": True,
+                    },
+                )
             return VerificationResult(
                 status=OutcomeStatus.FAILED,
                 message=action_result.message or "Action execution failed.",
-                evidence={"execution_status": action_result.status.value},
+                evidence={
+                    "execution_status": action_result.status.value,
+                    "handler_invoked": action_result.handler_invoked,
+                },
             )
 
         custom = self._verifiers.get(tool_name)

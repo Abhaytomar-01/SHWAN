@@ -206,6 +206,155 @@ class AdversarialActionEngineTests(unittest.TestCase):
         self.assertEqual(result.outcome, OutcomeStatus.UNKNOWN.value)
         self.assertNotIn("success!", result.message.lower())
 
+    def test_post_execution_audit_failure_never_retries_or_claims_success(self):
+        """Idempotent AND non-idempotent tools run exactly once when post-exec audit fails."""
+        from assistant.intelligence.verifier import classify_failure
+
+        for idempotent in (True, False):
+            with self.subTest(idempotent=idempotent):
+                self.calls.clear()
+                store = TaskStore(
+                    self.root / f"audit-fail-{idempotent}.db",
+                    require_encryption=False,
+                    allow_plaintext=True,
+                )
+                coord = TaskCoordinator(self.engine, self.permissions, ResultVerifier(), store)
+
+                def fail_post_audit(event, **kwargs):
+                    if event == "action_executed":
+                        raise RuntimeError("disk full /Users/abby/secret.db")
+
+                task = StructuredTask(
+                    task_id=f"post-audit-{idempotent}",
+                    original_objective="Run op",
+                    normalized_objective="Run op",
+                    request_kind="single_action",
+                    subtasks=(
+                        Subtask(
+                            "s1", "Safe op", "safe_op", {"value": "once"},
+                            idempotent=idempotent, max_retries=2,
+                        ),
+                    ),
+                )
+                with patch.object(ae_module, "record_security_event", side_effect=fail_post_audit):
+                    report = coord.execute_task(task)
+
+                # Executed strictly once — never retried even when idempotent=True.
+                self.assertEqual(self.calls, [("safe_op", "once")])
+                self.assertEqual(report.outcome, OutcomeStatus.REQUIRES_USER_INPUT)
+                self.assertEqual(report.records[0]["status"], ExecutionStatus.AUDIT_FAILURE.value)
+                self.assertTrue(report.records[0]["handler_invoked"])
+                self.assertTrue(report.records[0]["reconciliation_required"])
+                self.assertEqual(report.records[0]["failure_kind"], FailureKind.AUDIT_FAILURE.value)
+                self.assertNotIn("secret.db", report.records[0]["message"])
+                self.assertIsNotNone(report.records[0]["request_id"])
+
+                # Persisted state requires reconciliation on resume and does not re-execute.
+                persisted = store.get_task(task.task_id)
+                self.assertEqual(persisted.status, "requires_input")
+                self.assertEqual(persisted.get_subtask("s1").status, "unknown")
+                self.assertEqual(persisted.get_subtask("s1").failure_kind, FailureKind.AUDIT_FAILURE.value)
+
+                client = MagicMock()
+                client.chat_text.return_value = "Success! Verified and complete."
+                eng = IntelligenceEngine(client, self.registry, self.engine, self.permissions, task_store=store)
+                resumed = eng.resume_task(task.task_id)
+                self.assertFalse(resumed.success)
+                self.assertEqual(resumed.outcome, OutcomeStatus.REQUIRES_USER_INPUT.value)
+                self.assertEqual(len(self.calls), 1)
+                client.chat_text.assert_not_called()
+
+        # Verify ActionResult & classify_failure directly.
+        def fail_post(event, **kwargs):
+            if event == "action_executed":
+                raise RuntimeError("audit write failed")
+
+        with patch.object(ae_module, "record_security_event", side_effect=fail_post):
+            res = self.engine.execute("safe_op", {"value": "direct"})
+        self.assertFalse(res.success)
+        self.assertEqual(res.status, ExecutionStatus.AUDIT_FAILURE)
+        self.assertTrue(res.handler_invoked)
+        self.assertIsNotNone(res.request_id)
+        self.assertEqual(classify_failure(res), FailureKind.AUDIT_FAILURE)
+
+    def test_pre_execution_audit_failure_sets_handler_invoked_false(self):
+        def fail_pre(event, **kwargs):
+            if event == "action_execution_started":
+                raise RuntimeError("audit unavailable")
+
+        with patch.object(ae_module, "record_security_event", side_effect=fail_pre):
+            res = self.engine.execute("safe_op", {"value": "blocked"})
+        self.assertFalse(res.success)
+        self.assertFalse(res.handler_invoked)
+        self.assertEqual(self.calls, [])
+
+    def test_parallel_eligibility_permission_exception_fails_closed(self):
+        import threading
+        import time
+
+        store = TaskStore(
+            self.root / "parallel-auth-err.db",
+            require_encryption=False,
+            allow_plaintext=True,
+        )
+        coord = TaskCoordinator(self.engine, self.permissions, ResultVerifier(), store)
+        task = StructuredTask(
+            task_id="par-exc",
+            original_objective="Parallel",
+            normalized_objective="Parallel",
+            request_kind="multi_step",
+            subtasks=(
+                Subtask("s1", "First", "safe_op", {"value": "a"}, idempotent=True),
+                Subtask("s2", "Second", "safe_op", {"value": "b"}, idempotent=True),
+            ),
+        )
+        with patch.object(
+            self.permissions, "evaluate",
+            side_effect=RuntimeError("policy engine crashed /Users/abby/secret"),
+        ):
+            report = coord.execute_task(task)
+
+        # Does not crash, does not fall back to sequential execution, never invokes handler.
+        self.assertEqual(report.outcome, OutcomeStatus.FAILED)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(report.records[0]["status"], ExecutionStatus.UNKNOWN_POLICY.value)
+        self.assertEqual(report.records[0]["failure_kind"], FailureKind.AUTHORIZATION.value)
+        self.assertNotIn("secret", report.records[0]["message"])
+
+        # Independent eligible SAFE subtasks still run in parallel when policy succeeds.
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+
+        def slow_op(value):
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+            time.sleep(0.06)
+            with lock:
+                active -= 1
+            return {"value": value}
+
+        self.registry.register(ToolDefinition(
+            name="slow_safe", description="Slow safe",
+            parameters={"type": "object", "properties": {"value": {"type": "string"}}, "required": ["value"]},
+            handler=slow_op, permission_level=PermissionLevel.SAFE,
+        ))
+        par_task = StructuredTask(
+            task_id="par-ok",
+            original_objective="Parallel OK",
+            normalized_objective="Parallel OK",
+            request_kind="multi_step",
+            subtasks=(
+                Subtask("p1", "P1", "slow_safe", {"value": "1"}, idempotent=True),
+                Subtask("p2", "P2", "slow_safe", {"value": "2"}, idempotent=True),
+            ),
+        )
+        ok_report = coord.execute_task(par_task)
+        self.assertEqual(ok_report.outcome, OutcomeStatus.SUCCESS)
+        self.assertGreaterEqual(max_active, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

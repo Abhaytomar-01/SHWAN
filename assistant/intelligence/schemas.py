@@ -31,6 +31,7 @@ class FailureKind(Enum):
     DEPENDENCY = "dependency"
     VERIFICATION = "verification"
     RESOURCE_LIMIT = "resource_limit"
+    AUDIT_FAILURE = "audit_failure"
 
 
 class RequestKind(Enum):

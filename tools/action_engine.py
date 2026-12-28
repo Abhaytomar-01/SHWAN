@@ -13,6 +13,7 @@ invalid_grant    — grant was expired, consumed, or did not match.
 invalid_args     — argument schema validation failed.
 tool_not_found   — the requested tool is not registered.
 unknown_policy   — the policy returned an unrecognised decision.
+audit_failure    — handler ran, but mandatory post-execution audit failed.
 """
 
 from dataclasses import dataclass, field
@@ -36,6 +37,7 @@ class ExecutionStatus(Enum):
     INVALID_ARGS = "invalid_args"
     TOOL_NOT_FOUND = "tool_not_found"
     UNKNOWN_POLICY = "unknown_policy"
+    AUDIT_FAILURE = "audit_failure"
 
 
 @dataclass
@@ -44,18 +46,47 @@ class ActionResult:
     message: str
     data: Any = None
     status: ExecutionStatus = field(default=ExecutionStatus.FAILED)
+    handler_invoked: bool = False
+    request_id: str | None = None
 
     # Convenience constructor helpers ----------------------------------------
 
     @classmethod
-    def ok(cls, data: Any = None, message: str = "Action executed successfully.") -> "ActionResult":
-        return cls(success=True, message=message, data=data, status=ExecutionStatus.SUCCESS)
+    def ok(
+        cls,
+        data: Any = None,
+        message: str = "Action executed successfully.",
+        *,
+        request_id: str | None = None,
+    ) -> "ActionResult":
+        return cls(
+            success=True,
+            message=message,
+            data=data,
+            status=ExecutionStatus.SUCCESS,
+            handler_invoked=True,
+            request_id=request_id,
+        )
 
     @classmethod
-    def err(cls, status: ExecutionStatus, message: str) -> "ActionResult":
+    def err(
+        cls,
+        status: ExecutionStatus,
+        message: str,
+        *,
+        handler_invoked: bool = False,
+        request_id: str | None = None,
+    ) -> "ActionResult":
         """Return a failure result. `success` is always False for non-SUCCESS status."""
         assert status != ExecutionStatus.SUCCESS, "Use ActionResult.ok() for success."
-        return cls(success=False, message=message, data=None, status=status)
+        return cls(
+            success=False,
+            message=message,
+            data=None,
+            status=status,
+            handler_invoked=handler_invoked,
+            request_id=request_id,
+        )
 
 
 class ActionEngine:
@@ -354,9 +385,11 @@ class ActionEngine:
             return ActionResult.err(
                 ExecutionStatus.FAILED,
                 f"Tool execution failed ({type(exc).__name__}).",
+                handler_invoked=True,
+                request_id=request_id,
             )
 
-        # 7. Mandatory post-execution audit event (do not falsely claim handler never ran).
+        # 7. Mandatory post-execution audit event (distinct non-retryable state).
         try:
             record_security_event(
                 "action_executed", operation=tool_name,
@@ -368,7 +401,10 @@ class ActionEngine:
             )
         except Exception:
             return ActionResult.err(
-                ExecutionStatus.FAILED,
-                "Action executed, but mandatory security audit recording failed.",
+                ExecutionStatus.AUDIT_FAILURE,
+                "Action executed, but mandatory security audit recording failed. "
+                "Reconciliation is required before retrying.",
+                handler_invoked=True,
+                request_id=request_id,
             )
-        return ActionResult.ok(result_data)
+        return ActionResult.ok(result_data, request_id=request_id)

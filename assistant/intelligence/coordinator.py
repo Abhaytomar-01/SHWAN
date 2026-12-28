@@ -35,6 +35,13 @@ AUTH_FAILURES = frozenset({
 })
 
 
+@dataclass(frozen=True)
+class _ParallelEligibility:
+    eligible: bool
+    policy_error: bool = False
+    reason: str = ""
+
+
 @dataclass
 class ExecutionReport:
     task: StructuredTask
@@ -110,16 +117,27 @@ class TaskCoordinator:
             with self._state_lock:
                 self.task_store.save_task(task)
 
-    def _can_run_in_parallel(self, subtask: Subtask) -> bool:
+    def _check_parallel_eligibility(self, subtask: Subtask) -> _ParallelEligibility:
         if not subtask.idempotent:
-            return False
+            return _ParallelEligibility(False, reason="not_idempotent")
         tool = self.action_engine.registry.get(subtask.tool_name)
         if tool is None or tool.permission_level != PermissionLevel.SAFE:
-            return False
-        decision = self.permission_manager.evaluate(
-            tool.permission_level, tool.risk, operation=subtask.tool_name
+            return _ParallelEligibility(False, reason="not_safe_or_missing")
+        try:
+            decision = self.permission_manager.evaluate(
+                tool.permission_level, tool.risk, operation=subtask.tool_name
+            )
+        except Exception:
+            return _ParallelEligibility(
+                False, policy_error=True, reason="policy_evaluation_error"
+            )
+        return _ParallelEligibility(
+            eligible=(decision.status == PermissionStatus.ALLOWED),
+            reason=decision.status.value if isinstance(decision.status, PermissionStatus) else "unknown_policy",
         )
-        return decision.status == PermissionStatus.ALLOWED
+
+    def _can_run_in_parallel(self, subtask: Subtask) -> bool:
+        return self._check_parallel_eligibility(subtask).eligible
 
     def _run_one(
         self,
@@ -216,6 +234,27 @@ class TaskCoordinator:
             )
             subtask.verification_status = verification.status.value
             subtask.verification_message = verification.message
+
+            if result.status == ExecutionStatus.AUDIT_FAILURE:
+                with self._state_lock:
+                    subtask.status = "unknown"
+                    subtask.failure_kind = FailureKind.AUDIT_FAILURE.value
+                    subtask.failure_message = result.message
+                    subtask.verification_status = OutcomeStatus.UNKNOWN.value
+                    subtask.verification_message = verification.message
+                self._persist(task)
+                return {
+                    "subtask_id": subtask.subtask_id,
+                    "tool": subtask.tool_name,
+                    "status": ExecutionStatus.AUDIT_FAILURE.value,
+                    "handler_invoked": True,
+                    "reconciliation_required": True,
+                    "verification_status": OutcomeStatus.UNKNOWN.value,
+                    "verification_message": verification.message,
+                    "failure_kind": FailureKind.AUDIT_FAILURE.value,
+                    "message": result.message,
+                    "request_id": subtask.request_id,
+                }, True
 
             if result.success and verification.status == OutcomeStatus.SUCCESS:
                 with self._state_lock:
@@ -324,8 +363,18 @@ class TaskCoordinator:
                 ordered = task.topological_order()
                 by_id = {s.subtask_id: s for s in ordered}
 
-                # Do not blindly re-execute non-idempotent unknown subtasks from an interrupted run.
+                # Do not blindly re-execute non-idempotent unknown subtasks from an interrupted run
+                # or any subtask whose post-execution audit failed.
                 for sub in ordered:
+                    if sub.status == "unknown" and sub.failure_kind == FailureKind.AUDIT_FAILURE.value:
+                        task.status = "requires_input"
+                        needs_user_message = (
+                            f"Subtask '{sub.subtask_id}' ({sub.tool_name}) already executed, "
+                            f"but mandatory post-execution audit recording failed. Please "
+                            f"reconcile its actual state before retrying."
+                        )
+                        self._persist(task)
+                        return ExecutionReport(task, OutcomeStatus.REQUIRES_USER_INPUT, records, artifacts, needs_user_message)
                     if sub.status == "unknown" and not sub.idempotent and sub.failure_kind == FailureKind.INTERRUPTED.value:
                         task.status = "requires_input"
                         needs_user_message = (
@@ -398,7 +447,34 @@ class TaskCoordinator:
                     break
 
                 # Safe parallel batch only for independent, idempotent, SAFE/ALLOWED subtasks.
-                parallel_batch = [s for s in ready if self._can_run_in_parallel(s)]
+                # Policy evaluation errors fail closed and never fall through to unverified execution.
+                parallel_batch: list[Subtask] = []
+                for candidate in ready:
+                    elig = self._check_parallel_eligibility(candidate)
+                    if elig.policy_error:
+                        with self._state_lock:
+                            candidate.status = "failed"
+                            candidate.failure_kind = FailureKind.AUTHORIZATION.value
+                            candidate.failure_message = (
+                                "Permission evaluation failed during scheduling. Action blocked."
+                            )
+                            candidate.verification_status = OutcomeStatus.FAILED.value
+                        self._persist(task)
+                        records.append({
+                            "subtask_id": candidate.subtask_id,
+                            "tool": candidate.tool_name,
+                            "status": ExecutionStatus.UNKNOWN_POLICY.value,
+                            "verification_status": OutcomeStatus.FAILED.value,
+                            "failure_kind": FailureKind.AUTHORIZATION.value,
+                            "message": candidate.failure_message,
+                            "request_id": candidate.request_id,
+                        })
+                        auth_stopped = True
+                        break
+                    if elig.eligible:
+                        parallel_batch.append(candidate)
+                if auth_stopped:
+                    break
                 if len(parallel_batch) >= 2:
                     with ThreadPoolExecutor(max_workers=min(self.max_workers, len(parallel_batch))) as pool:
                         future_map = {
@@ -516,6 +592,11 @@ class TaskCoordinator:
         unknown = sum(1 for st in statuses if st == "unknown")
         partial_verified = any(v == OutcomeStatus.PARTIAL.value for v in executed_verifications)
 
+        if any(
+            s.status == "unknown" and s.failure_kind == FailureKind.AUDIT_FAILURE.value
+            for s in task.subtasks
+        ):
+            return OutcomeStatus.REQUIRES_USER_INPUT
         if auth_stopped and completed == 0:
             return OutcomeStatus.FAILED
         if completed > 0 and (failed > 0 or unknown > 0 or partial_verified):
