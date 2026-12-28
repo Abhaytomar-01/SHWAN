@@ -7,17 +7,18 @@ import urllib.error
 import math
 import re
 
-from memory.database import (
-    _connect_db as connect_db,
-    create_tables,
+from memory.service import (
+    initialize_memory_store,
     get_memories,
     get_structured_memories,
     get_memories_without_embeddings,
-    get_memory_history
-)
-from memory.service import (
+    get_memory_history, authorize_user_write,
     save_memory, update_memory_metadata, delete_memory, purge_memory,
     update_memory_embedding, update_memory_with_history,
+    save_memory_with_replacements,
+    update_memory_statuses, purge_memories,
+    update_memory_metadata_for_maintenance,
+    update_memory_embedding_for_maintenance,
 )
 from assistant.core import SHWANCore
 from tools.policy import AutonomyMode
@@ -31,7 +32,6 @@ from assistant.development import (
 )
 from assistant.model_settings import get_chat_model
 from assistant.voice import session as voice_session
-from assistant.voice import confirm as voice_confirm
 from assistant.intelligence.ollama_client import OllamaClient
 from assistant.intelligence.planner import is_opinion_request
 from assistant import dialogue
@@ -509,13 +509,12 @@ def populate_missing_memory_metadata():
             memory["content"]
         )
 
-        updated = update_memory_metadata(
+        updated = update_memory_metadata_for_maintenance(
             memory["id"],
             structured["type"],
             structured["subject"],
             structured["status"],
-            approved=True,
-            authorization_source="startup_metadata_maintenance",
+            reason="startup_metadata_backfill",
         )
 
         if updated:
@@ -540,14 +539,8 @@ def prepare_memory_metadata(content):
 # =====================================
 
 def initialize_memory():
-
-    connection = connect_db()
-
-    try:
-        create_tables(connection)
-
-    finally:
-        connection.close()
+    initialize_memory_store()
+    task_list.initialize_store()
 
     print("Checking existing memories...")
 
@@ -567,11 +560,10 @@ def initialize_memory():
                 purpose="document"
             )
 
-            update_memory_embedding(
+            update_memory_embedding_for_maintenance(
                 memory_id,
                 embedding,
-                approved=True,
-                authorization_source="startup_embedding_maintenance",
+                reason="startup_embedding_backfill",
             )
 
             print(f"Memory {memory_id} processed.")
@@ -616,11 +608,10 @@ def rebuild_all_memory_embeddings():
             purpose="document"
         )
 
-        update_memory_embedding(
+        update_memory_embedding_for_maintenance(
             memory_id,
             embedding,
-            approved=True,
-            authorization_source="operator_embedding_rebuild",
+            reason="operator_embedding_rebuild",
         )
 
         print(f"Memory {memory_id} updated.")
@@ -1005,13 +996,6 @@ def get_context_memories(question, limit=5):
     return list(dict.fromkeys(found))[:limit]
 
 
-def set_status(record, status):
-    update_memory_metadata(
-        record["id"], record["memory_type"], record["subject"], status,
-        approved=True, authorization_source="confirmed_memory_control",
-    )
-
-
 def control_memories(message):
     """Handle 'forget ...' and 'I finished learning ...'."""
 
@@ -1040,16 +1024,26 @@ def control_memories(message):
         print(f"- [{record['id']}] {record['content']}")
 
     if finished:
-        if input("Mark as finished? [y/N] ").strip().lower() == "y":
-            for record in matches:
-                set_status(record, "past")
+        updates = tuple((record["id"], "past") for record in matches)
+        grant = authorize_user_write(
+            "update_memory_statuses", {"updates": updates},
+            "Mark the matching learning memories as finished?",
+            spoken_prompt="Should I mark the matching learning memories as finished?",
+        )
+        if grant is not None:
+            update_memory_statuses(updates, authorization=grant)
             print("SHWAN: Marked as past.")
         return True
 
-    if input("Permanently delete these, including history? Type yes: ").strip().lower() == "yes":
-        for record in matches:
-            purge_memory(record["id"], approved=True,
-                         authorization_source="confirmed_forget_request")
+    memory_ids = tuple(record["id"] for record in matches)
+    grant = authorize_user_write(
+        "purge_memories", {"memory_ids": memory_ids},
+        "Permanently delete the matching memories and their history?",
+        spoken_prompt="Should I permanently delete the matching memories and their history?",
+        strong=True,
+    )
+    if grant is not None:
+        purge_memories(memory_ids, authorization=grant)
         print("SHWAN: Deleted.")
     else:
         print("SHWAN: Nothing was deleted.")
@@ -1059,28 +1053,6 @@ def control_memories(message):
 
 # Proposals the user rejected in this session are not offered again.
 rejected_proposals = set()
-
-
-def approved(prompt):
-    """Anything except a clear yes, including Ctrl+C or Ctrl+D, means no."""
-
-    try:
-        return input(f"{prompt} [y/N] ").strip().lower() in ("y", "yes")
-    except (EOFError, KeyboardInterrupt):
-        print()
-        return False
-
-
-def approved_to_save(typed_prompt, spoken_question):
-    """Memory saves are asked aloud in voice mode, otherwise typed.
-
-    Actions and deletions never use this: they stay typed.
-    """
-
-    if voice_confirm.ask:
-        return voice_confirm.ask(spoken_question)
-
-    return approved(typed_prompt)
 
 
 def capture_memories(message):
@@ -1110,40 +1082,6 @@ def capture_memories(message):
             if key in rejected_proposals or is_saved(fact, records):
                 continue
 
-            print()
-
-            if not approved_to_save(
-                f"Remember this? {fact['attribute']}: {fact['value']}",
-                f"Abhay, should I save this? {fact['attribute']}: {fact['value']}"
-            ):
-                rejected_proposals.add(key)
-                print("Not saved.")
-                continue
-
-            # Ask about old facts. Nothing is changed without a yes.
-            to_replace = []
-            clashes = conflicts(fact, records)
-
-            if clashes:
-                old_values = ", ".join(r["value"] for r in clashes)
-
-                if not approved_to_save(
-                    f"Replace {old_values} with {fact['value']}?",
-                    f"Should I replace {old_values} with {fact['value']}?"
-                ):
-                    print("Kept the old one. The new one was not saved.")
-                    continue
-
-                to_replace = clashes
-
-            else:
-                for old in replaced_by(fact, records, message):
-                    if approved_to_save(
-                        f"Have you stopped learning {old['value']}?",
-                        f"Have you stopped learning {old['value']}?"
-                    ):
-                        to_replace.append(old)
-
             status = (
                 temporary_status(message)
                 if fact["type"] == "temporary" else "current"
@@ -1154,26 +1092,51 @@ def capture_memories(message):
             except Exception:
                 embedding = None
 
-            save_memory(
-                "personal",
-                fact["quote"],
-                embedding=embedding,
-                memory_type=fact["type"],
-                subject=fact["value"],
-                status=status,
-                attribute=fact["attribute"],
-                value=fact["value"],
-                source="user_chat",
-                approved=True,
-                authorization_source="approved_memory_capture",
+            to_replace = conflicts(fact, records)
+            if not to_replace:
+                to_replace = replaced_by(fact, records, message)
+            replace_ids = tuple(record["id"] for record in to_replace)
+            request = dict(category="personal", content=fact["quote"],
+                           embedding=embedding, memory_type=fact["type"],
+                           subject=fact["value"], status=status,
+                           attribute=fact["attribute"], value=fact["value"],
+                           source="user_chat")
+            if replace_ids:
+                request["replace_ids"] = replace_ids
+                old_values = ", ".join(
+                    str(record.get("value") or record.get("content") or "")
+                    for record in to_replace
+                )
+                question = (f"Save {fact['attribute']}: {fact['value']} and mark "
+                            f"these prior facts as no longer current: {old_values}?")
+            else:
+                question = f"Remember this? {fact['attribute']}: {fact['value']}"
+            operation = "save_memory_with_replacements" if replace_ids else "save_memory"
+            grant = authorize_user_write(
+                operation, request, question,
+                spoken_prompt=question,
+                source="voice_or_typed_user_approval",
             )
+            if grant is None:
+                rejected_proposals.add(key)
+                print("Not saved.")
+                continue
+            if replace_ids:
+                save_memory_with_replacements(
+                    "personal", fact["quote"], embedding=embedding,
+                    memory_type=fact["type"], subject=fact["value"], status=status,
+                    attribute=fact["attribute"], value=fact["value"],
+                    source="user_chat", replace_ids=replace_ids, authorization=grant,
+                )
+            else:
+                save_memory(
+                    "personal", fact["quote"], embedding=embedding,
+                    memory_type=fact["type"], subject=fact["value"], status=status,
+                    attribute=fact["attribute"], value=fact["value"],
+                    source="user_chat", authorization=grant,
+                )
             saved = True
             print("Saved.")
-
-            # Old facts are kept as history.
-            for old in to_replace:
-                set_status(old, "past")
-                print(f"No longer current: {old['value']}")
 
         except Exception as error:
             print(f"Could not save: {type(error).__name__}")
@@ -1399,19 +1362,22 @@ def handle_memory_update(
         print("\nNew memory:")
         print(new_content)
 
-        confirmation = input(
-            "\nConfirm this update? (y/n): "
-        ).strip().lower()
-
-        if confirmation not in ("y", "yes"):
-
-            print("SHWAN: Update cancelled.")
-
-            return "cancel"
-
         memory_type, subject, status = prepare_memory_metadata(
             new_content
         )
+
+        request = dict(memory_id=selected_id,
+                       new_category=selected_memory["category"],
+                       new_content=new_content, new_embedding=new_embedding,
+                       memory_type=memory_type, subject=subject, status=status)
+        grant = authorize_user_write(
+            "update_memory_with_history", request,
+            "Confirm replacing the selected memory with the new text shown above?",
+            resource_id=selected_id, strong=True, source="memory_correction",
+        )
+        if grant is None:
+            print("SHWAN: Update cancelled.")
+            return "cancel"
 
         updated = update_memory_with_history(
             selected_id,
@@ -1421,8 +1387,7 @@ def handle_memory_update(
             memory_type,
             subject,
             status,
-            approved=True,
-            authorization_source="confirmed_memory_update",
+            authorization=grant,
         )
 
         if updated:
@@ -1740,16 +1705,20 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
                 return remember_origin_exchange(f"I already remember your {kind}'s name.")
             if existing:
                 return f"I have a different name saved for your {kind}. Please review /structured."
-            if not approved_to_save(
-                f"Remember this? {attribute}: {name}",
-                f"Abhay, should I save your {kind}'s name, {name}?"
-            ):
+            request = dict(category="personal", content=user_input, embedding=None,
+                           memory_type="personal", subject=kind, status="current",
+                           attribute=attribute, value=name, source="user_chat")
+            grant = authorize_user_write(
+                "save_memory", request, f"Remember this? {attribute}: {name}",
+                spoken_prompt=f"Should I remember your {kind}'s name, {name}?",
+                source="relationship_capture",
+            )
+            if grant is None:
                 return "Okay, I won't save it."
             save_memory(
                 "personal", user_input, embedding=None, memory_type="personal",
                 subject=kind, status="current", attribute=attribute, value=name,
-                source="user_chat", approved=True,
-                authorization_source="approved_relationship_capture",
+                source="user_chat", authorization=grant,
             )
             return remember_origin_exchange(f"I'll remember your {kind}'s name is {name}.")
         except Exception as error:
@@ -1764,16 +1733,22 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
                 return remember_origin_exchange("I already remember that naming detail.")
             if existing:
                 return "I have a different naming detail saved. Please review it in /structured."
-            if not approved_to_save(
-                f"Remember this about my name? {origin}",
-                "Abhay, should I save this story about my name?"
-            ):
+            request = dict(category="general", content=f"I named you {origin}",
+                           embedding=None, memory_type="personal", subject="SHWAN",
+                           status="current", attribute=ORIGIN_ATTRIBUTE,
+                           value=origin, source="user_chat")
+            grant = authorize_user_write(
+                "save_memory", request, f"Remember this about my name? {origin}",
+                spoken_prompt=f"Should I save this story about my name: {origin}?",
+                source="naming_origin_capture",
+            )
+            if grant is None:
                 return "Okay, I won't save it."
             save_memory(
                 "general", f"I named you {origin}", embedding=None,
                 memory_type="personal", subject="SHWAN", status="current",
                 attribute=ORIGIN_ATTRIBUTE, value=origin, source="user_chat",
-                approved=True, authorization_source="approved_naming_capture",
+                authorization=grant,
             )
             return remember_origin_exchange("I'll remember that detail about my name.")
         except Exception as error:
@@ -1815,16 +1790,10 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
         mode = AutonomyMode(requested.casefold())
         if mode is core.policy.mode:
             return f"Autonomy mode is already {mode.value}."
-        try:
-            confirmation = input(
-                f"Changing autonomy to {mode.value} changes which actions run automatically. "
-                "Type CONFIRM to authorize this policy change: "
-            )
-        except (EOFError, KeyboardInterrupt):
+        grant = core.policy.request_mode_change(mode)
+        if grant is None:
             return "Policy change cancelled."
-        if confirmation.strip() != "CONFIRM":
-            return "Policy change cancelled."
-        core.policy.set_mode(mode, approved=True, source="typed_strong_confirmation")
+        core.policy.set_mode(mode, authorization=grant)
         return f"Autonomy mode changed to {mode.value}."
 
     intent = core.recognize_intent(user_input)
@@ -2085,18 +2054,19 @@ def main(*, voice_only=False):
                             "SHWAN: Enter a positive memory ID."
                         )
 
-                    elif delete_memory(memory_id, approved=True,
-                                       authorization_source="explicit_delete_command"):
-
-                        print(
-                            "SHWAN: Memory deleted."
-                        )
-
                     else:
-
-                        print(
-                            "SHWAN: Memory ID not found."
+                        grant = authorize_user_write(
+                            "delete_memory", {"memory_id": memory_id},
+                            f"Delete memory {memory_id}? Its history will be retained.",
+                            resource_id=memory_id, strong=True,
+                            source="typed_delete_request",
                         )
+                        if grant is None:
+                            print("SHWAN: Deletion cancelled.")
+                        elif delete_memory(memory_id, authorization=grant):
+                            print("SHWAN: Memory deleted.")
+                        else:
+                            print("SHWAN: Memory ID not found.")
 
                 except ValueError:
 
@@ -2144,6 +2114,18 @@ def main(*, voice_only=False):
                             prepare_memory_metadata(content)
                         )
 
+                        request = dict(category="general", content=content,
+                                       embedding=embedding, memory_type=memory_type,
+                                       subject=subject, status=status,
+                                       attribute=None, value=None, source=None)
+                        grant = authorize_user_write(
+                            "save_memory", request,
+                            "Save the memory shown above?",
+                            source="explicit_remember_request",
+                        )
+                        if grant is None:
+                            print("SHWAN: No memory was saved.")
+                            continue
                         save_memory(
                             "general",
                             content,
@@ -2151,8 +2133,7 @@ def main(*, voice_only=False):
                             memory_type,
                             subject,
                             status,
-                            approved=True,
-                            authorization_source="explicit_remember_command",
+                            authorization=grant,
                         )
 
                         print(

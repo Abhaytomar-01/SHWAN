@@ -2,6 +2,7 @@
 import sqlite3
 import json
 import keyring
+import os
 
 from pathlib import Path
 from urllib.parse import quote
@@ -165,15 +166,55 @@ def connect_db():
 
 def _connect_db():
     """Internal writable connection; write APIs validate grants before using it."""
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(DATABASE_PATH, flags, 0o600)
+    try:
+        os.fchmod(descriptor, 0o600)
+    finally:
+        os.close(descriptor)
     return sqlite3.connect(DATABASE_PATH)
 
 
 def _require_write_authorization(authorization, operation, request):
-    if not consume_memory_write_grant(authorization, operation, request):
+    resource_id = request.get("memory_id")
+    if not consume_memory_write_grant(authorization, operation, request,
+                                     resource_id=resource_id):
         record_security_event("authorization_denied", operation=operation,
                               decision="denied", reason_code="missing_or_invalid_grant",
                               source="memory_database")
         raise PermissionError("A valid one-use memory authorization is required.")
+
+
+def _prior_receipt(connection, authorization, operation):
+    row = connection.execute(
+        "SELECT operation, result_id FROM memory_write_receipts WHERE request_id = ?",
+        (authorization.request_id,),
+    ).fetchone()
+    if row is None:
+        return False, None
+    if row[0] != operation:
+        raise PermissionError("Request identity was already used for a different write.")
+    return True, row[1]
+
+
+def _record_receipt(connection, authorization, operation, result_id):
+    connection.execute(
+        "INSERT INTO memory_write_receipts (request_id, operation, result_id) "
+        "VALUES (?, ?, ?)",
+        (authorization.request_id, operation, result_id),
+    )
+
+
+def _commit_authorized_write(connection, authorization, operation, result_id):
+    record_security_event("memory_write_commit_pending", operation=operation,
+                          subject_id=result_id, request_id=authorization.request_id,
+                          grant_id=authorization.grant_id, decision="pending",
+                          source=authorization.source)
+    connection.commit()
+    record_security_event("memory_write", operation=operation,
+                          subject_id=result_id, request_id=authorization.request_id,
+                          grant_id=authorization.grant_id, decision="success",
+                          result="committed", source=authorization.source)
 
 
 # ==========================================
@@ -205,8 +246,14 @@ def add_missing_columns(cursor, table_name, definitions):
 # DATABASE INITIALIZATION
 # ==========================================
 
-def create_tables(connection):
-
+def create_tables(connection, *, authorization=None):
+    _require_write_authorization(authorization, "initialize_memory_schema",
+                                 {"schema_version": 2})
+    record_security_event("memory_write_started", operation="initialize_memory_schema",
+                          request_id=authorization.request_id,
+                          grant_id=authorization.grant_id, decision="started",
+                          source=authorization.source)
+    connection.execute("BEGIN IMMEDIATE")
     cursor = connection.cursor()
 
     cursor.execute("""
@@ -229,7 +276,8 @@ def create_tables(connection):
             "status": "TEXT",
             "attribute": "TEXT",
             "value": "TEXT",
-            "source": "TEXT"
+            "source": "TEXT",
+            "request_id": "TEXT"
         }
     )
 
@@ -258,13 +306,65 @@ def create_tables(connection):
             "old_status": "TEXT",
             "new_memory_type": "TEXT",
             "new_subject": "TEXT",
-            "new_status": "TEXT"
+            "new_status": "TEXT",
+            "old_attribute": "TEXT",
+            "old_value": "TEXT",
+            "old_source": "TEXT",
+            "new_attribute": "TEXT",
+            "new_value": "TEXT",
+            "new_source": "TEXT",
+            "request_id": "TEXT"
         }
     )
 
-    connection.commit()
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS memory_write_receipts (
+            request_id TEXT PRIMARY KEY,
+            operation TEXT NOT NULL,
+            result_id INTEGER,
+            applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
 
-    print("Memory database initialized.")
+    record_security_event("memory_write_commit_pending", operation="initialize_memory_schema",
+                          request_id=authorization.request_id,
+                          grant_id=authorization.grant_id, decision="pending",
+                          source=authorization.source)
+    connection.commit()
+    record_security_event("memory_write", operation="initialize_memory_schema",
+                          request_id=authorization.request_id,
+                          grant_id=authorization.grant_id, decision="success",
+                          result="committed", source=authorization.source)
+
+
+def _append_memory_history(cursor, memory_id, old_values, new_values, request_id):
+    cursor.execute("""
+        INSERT INTO memory_history (
+            memory_id, old_category, old_content, old_embedding,
+            new_category, new_content, new_embedding, old_memory_type,
+            old_subject, old_status, new_memory_type, new_subject,
+            new_status, old_attribute, old_value, old_source,
+            new_attribute, new_value, new_source, request_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (memory_id, old_values["category"], old_values["content"],
+          old_values["embedding"], new_values["category"], new_values["content"],
+          new_values["embedding"], old_values["memory_type"], old_values["subject"],
+          old_values["status"], new_values["memory_type"], new_values["subject"],
+          new_values["status"], old_values["attribute"], old_values["value"],
+          old_values["source"], new_values["attribute"], new_values["value"],
+          new_values["source"], request_id))
+
+
+def _fetch_memory_snapshot(cursor, memory_id):
+    row = cursor.execute("""
+        SELECT category, content, embedding, memory_type, subject, status,
+               attribute, value, source
+        FROM memories WHERE id = ?
+    """, (memory_id,)).fetchone()
+    if row is None:
+        return None
+    return dict(zip(("category", "content", "embedding", "memory_type", "subject",
+                     "status", "attribute", "value", "source"), row))
 
 
 # ==========================================
@@ -294,6 +394,12 @@ def save_memory(
 
     try:
 
+        connection.execute("BEGIN IMMEDIATE")
+        replay, prior_id = _prior_receipt(connection, authorization, "save_memory")
+        if replay:
+            connection.commit()
+            return prior_id
+
         cursor = connection.cursor()
 
         encrypted_category = encrypt_value(category)
@@ -321,9 +427,10 @@ def save_memory(
                 status,
                 attribute,
                 value,
-                source
+                source,
+                request_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             encrypted_category,
             encrypted_content,
@@ -333,15 +440,75 @@ def save_memory(
             encrypted_status,
             encrypt_value(attribute),
             encrypt_value(value),
-            encrypt_value(source)
+            encrypt_value(source),
+            authorization.request_id
         ))
 
-        connection.commit()
+        result_id = cursor.lastrowid
+        _record_receipt(connection, authorization, "save_memory", result_id)
+        _commit_authorized_write(connection, authorization, "save_memory", result_id)
+        return result_id
 
-        return cursor.lastrowid
+    except Exception:
+        connection.rollback()
+        raise
 
     finally:
 
+        connection.close()
+
+
+def save_memory_with_replacements(category, content, embedding=None, memory_type=None,
+                                 subject=None, status=None, attribute=None, value=None,
+                                 source=None, replace_ids=(), *, authorization=None):
+    """Insert a fact and supersede selected prior facts in one transaction."""
+    replace_ids = tuple(dict.fromkeys(replace_ids))
+    request = dict(category=category, content=content, embedding=embedding,
+                   memory_type=memory_type, subject=subject, status=status,
+                   attribute=attribute, value=value, source=source,
+                   replace_ids=replace_ids)
+    _require_write_authorization(authorization, "save_memory_with_replacements", request)
+    connection = _connect_db()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        replay, prior_id = _prior_receipt(connection, authorization,
+                                          "save_memory_with_replacements")
+        if replay:
+            connection.commit()
+            return prior_id
+        cursor = connection.cursor()
+        old_rows = []
+        for memory_id in replace_ids:
+            old_values = _fetch_memory_snapshot(cursor, memory_id)
+            if old_values is None:
+                raise LookupError("A memory selected for replacement no longer exists.")
+            old_rows.append((memory_id, old_values))
+        for memory_id, old_values in old_rows:
+            new_values = dict(old_values, status=encrypt_value("past"))
+            _append_memory_history(cursor, memory_id, old_values, new_values,
+                                   authorization.request_id)
+            cursor.execute("UPDATE memories SET status = ? WHERE id = ?",
+                           (new_values["status"], memory_id))
+        embedding_data = json.dumps(embedding) if embedding is not None else None
+        cursor.execute("""
+            INSERT INTO memories (
+                category, content, embedding, memory_type, subject, status,
+                attribute, value, source, request_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (encrypt_value(category), encrypt_value(content),
+              encrypt_value(embedding_data), encrypt_value(memory_type),
+              encrypt_value(subject), encrypt_value(status), encrypt_value(attribute),
+              encrypt_value(value), encrypt_value(source), authorization.request_id))
+        memory_id = cursor.lastrowid
+        _record_receipt(connection, authorization,
+                        "save_memory_with_replacements", memory_id)
+        _commit_authorized_write(connection, authorization,
+                                 "save_memory_with_replacements", memory_id)
+        return memory_id
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
         connection.close()
 
 
@@ -481,26 +648,31 @@ def update_memory_metadata(
 
     try:
 
+        connection.execute("BEGIN IMMEDIATE")
+        replay, _ = _prior_receipt(connection, authorization, "update_memory_metadata")
+        if replay:
+            connection.commit()
+            return True
+
         cursor = connection.cursor()
-
+        old_values = _fetch_memory_snapshot(cursor, memory_id)
+        if old_values is None:
+            connection.rollback()
+            return False
+        new_values = dict(old_values)
+        new_values.update(memory_type=encrypt_value(memory_type),
+                          subject=encrypt_value(subject), status=encrypt_value(status))
+        _append_memory_history(cursor, memory_id, old_values, new_values,
+                               authorization.request_id)
         cursor.execute("""
-            UPDATE memories
-            SET memory_type = ?,
-                subject = ?,
-                status = ?
-            WHERE id = ?
-        """, (
-            encrypt_value(memory_type),
-            encrypt_value(subject),
-            encrypt_value(status),
-            memory_id
-        ))
+            UPDATE memories SET memory_type = ?, subject = ?, status = ? WHERE id = ?
+        """, (new_values["memory_type"], new_values["subject"],
+              new_values["status"], memory_id))
+        _record_receipt(connection, authorization, "update_memory_metadata", memory_id)
+        _commit_authorized_write(connection, authorization,
+                                 "update_memory_metadata", memory_id)
 
-        updated = cursor.rowcount > 0
-
-        connection.commit()
-
-        return updated
+        return True
 
     except Exception:
 
@@ -509,6 +681,40 @@ def update_memory_metadata(
 
     finally:
 
+        connection.close()
+
+
+def update_memory_statuses(updates, *, authorization=None):
+    updates = tuple((int(memory_id), status) for memory_id, status in updates)
+    request = {"updates": updates}
+    _require_write_authorization(authorization, "update_memory_statuses", request)
+    connection = _connect_db()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        replay, _ = _prior_receipt(connection, authorization, "update_memory_statuses")
+        if replay:
+            connection.commit()
+            return True
+        cursor = connection.cursor()
+        snapshots = []
+        for memory_id, status in updates:
+            old_values = _fetch_memory_snapshot(cursor, memory_id)
+            if old_values is None:
+                raise LookupError("A memory selected for status update no longer exists.")
+            new_values = dict(old_values, status=encrypt_value(status))
+            snapshots.append((memory_id, old_values, new_values))
+        for memory_id, old_values, new_values in snapshots:
+            _append_memory_history(cursor, memory_id, old_values, new_values,
+                                   authorization.request_id)
+            cursor.execute("UPDATE memories SET status = ? WHERE id = ?",
+                           (new_values["status"], memory_id))
+        _record_receipt(connection, authorization, "update_memory_statuses", None)
+        _commit_authorized_write(connection, authorization, "update_memory_statuses", None)
+        return True
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
         connection.close()
 
 
@@ -558,6 +764,12 @@ def update_memory_embedding(memory_id, embedding, *, authorization=None):
 
     try:
 
+        connection.execute("BEGIN IMMEDIATE")
+        replay, _ = _prior_receipt(connection, authorization, "update_memory_embedding")
+        if replay:
+            connection.commit()
+            return True
+
         cursor = connection.cursor()
 
         embedding_data = json.dumps(embedding)
@@ -573,7 +785,14 @@ def update_memory_embedding(memory_id, embedding, *, authorization=None):
             memory_id
         ))
 
-        connection.commit()
+        updated = cursor.rowcount > 0
+        if updated:
+            _record_receipt(connection, authorization, "update_memory_embedding", memory_id)
+            _commit_authorized_write(connection, authorization,
+                                     "update_memory_embedding", memory_id)
+        else:
+            connection.rollback()
+        return updated
 
     finally:
 
@@ -607,78 +826,31 @@ def update_memory_with_history(
 
     try:
 
+        connection.execute("BEGIN IMMEDIATE")
+        replay, _ = _prior_receipt(connection, authorization, "update_memory_with_history")
+        if replay:
+            connection.commit()
+            return True
+
         cursor = connection.cursor()
 
-        cursor.execute("""
-            SELECT
-                category,
-                content,
-                embedding,
-                memory_type,
-                subject,
-                status
-            FROM memories
-            WHERE id = ?
-        """, (memory_id,))
-
-        record = cursor.fetchone()
-
-        if record is None:
+        old_values = _fetch_memory_snapshot(cursor, memory_id)
+        if old_values is None:
+            connection.rollback()
             return False
-
-        old_category = decrypt_value(record[0])
-        old_content = decrypt_value(record[1])
-        old_embedding = decrypt_value(record[2])
-
-        old_type = decrypt_value(record[3])
-        old_subject = decrypt_value(record[4])
-        old_status = decrypt_value(record[5])
-
         encrypted_new_category = encrypt_value(new_category)
         encrypted_new_content = encrypt_value(new_content)
-
-        new_embedding_data = json.dumps(new_embedding)
-
-        encrypted_new_embedding = encrypt_value(
-            new_embedding_data
-        )
-
+        encrypted_new_embedding = encrypt_value(json.dumps(new_embedding))
         encrypted_new_type = encrypt_value(memory_type)
         encrypted_new_subject = encrypt_value(subject)
         encrypted_new_status = encrypt_value(status)
-
-        cursor.execute("""
-            INSERT INTO memory_history (
-                memory_id,
-                old_category,
-                old_content,
-                old_embedding,
-                new_category,
-                new_content,
-                new_embedding,
-                old_memory_type,
-                old_subject,
-                old_status,
-                new_memory_type,
-                new_subject,
-                new_status
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            memory_id,
-            encrypt_value(old_category),
-            encrypt_value(old_content),
-            encrypt_value(old_embedding),
-            encrypted_new_category,
-            encrypted_new_content,
-            encrypted_new_embedding,
-            encrypt_value(old_type),
-            encrypt_value(old_subject),
-            encrypt_value(old_status),
-            encrypted_new_type,
-            encrypted_new_subject,
-            encrypted_new_status
-        ))
+        new_values = dict(old_values)
+        new_values.update(category=encrypted_new_category, content=encrypted_new_content,
+                          embedding=encrypted_new_embedding,
+                          memory_type=encrypted_new_type, subject=encrypted_new_subject,
+                          status=encrypted_new_status, attribute=None, value=None)
+        _append_memory_history(cursor, memory_id, old_values, new_values,
+                               authorization.request_id)
 
         cursor.execute("""
             UPDATE memories
@@ -701,7 +873,9 @@ def update_memory_with_history(
             memory_id
         ))
 
-        connection.commit()
+        _record_receipt(connection, authorization, "update_memory_with_history", memory_id)
+        _commit_authorized_write(connection, authorization,
+                                 "update_memory_with_history", memory_id)
 
         return True
 
@@ -741,7 +915,16 @@ def get_memory_history(memory_id):
                 old_status,
                 new_memory_type,
                 new_subject,
-                new_status
+                new_status,
+                old_embedding,
+                new_embedding,
+                old_attribute,
+                old_value,
+                old_source,
+                new_attribute,
+                new_value,
+                new_source,
+                request_id
             FROM memory_history
             WHERE memory_id = ?
             ORDER BY id DESC
@@ -773,7 +956,16 @@ def get_memory_history(memory_id):
 
             "new_memory_type": decrypt_value(record[10]),
             "new_subject": decrypt_value(record[11]),
-            "new_status": decrypt_value(record[12])
+            "new_status": decrypt_value(record[12]),
+            "old_embedding": decrypt_value(record[13]),
+            "new_embedding": decrypt_value(record[14]),
+            "old_attribute": decrypt_value(record[15]),
+            "old_value": decrypt_value(record[16]),
+            "old_source": decrypt_value(record[17]),
+            "new_attribute": decrypt_value(record[18]),
+            "new_value": decrypt_value(record[19]),
+            "new_source": decrypt_value(record[20]),
+            "request_id": record[21]
 
         })
 
@@ -795,27 +987,60 @@ def purge_memory(memory_id, *, authorization=None):
 
     try:
         connection.execute("PRAGMA secure_delete = ON")
-
-        with connection:
-            tables = {
-                row[0] for row in connection.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'table'"
-                )
-            }
-            deleted = connection.execute(
-                "DELETE FROM memories WHERE id = ?", (memory_id,)
+        connection.execute("BEGIN IMMEDIATE")
+        replay, prior_count = _prior_receipt(connection, authorization, "purge_memory")
+        if replay:
+            connection.commit()
+            return bool(prior_count)
+        tables = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")}
+        deleted = connection.execute("DELETE FROM memories WHERE id = ?",
+                                     (memory_id,)).rowcount
+        connection.execute("DELETE FROM memory_history WHERE memory_id = ?", (memory_id,))
+        if "memory_archive" in tables:
+            deleted += connection.execute(
+                "DELETE FROM memory_archive WHERE original_memory_id = ?", (memory_id,)
             ).rowcount
-            connection.execute(
-                "DELETE FROM memory_history WHERE memory_id = ?", (memory_id,)
-            )
-            if "memory_archive" in tables:
-                deleted += connection.execute(
-                    "DELETE FROM memory_archive WHERE original_memory_id = ?",
-                    (memory_id,)
-                ).rowcount
-
+        _record_receipt(connection, authorization, "purge_memory", deleted)
+        _commit_authorized_write(connection, authorization, "purge_memory", memory_id)
         return deleted > 0
+    except Exception:
+        connection.rollback()
+        raise
 
+    finally:
+        connection.close()
+
+
+def purge_memories(memory_ids, *, authorization=None):
+    memory_ids = tuple(dict.fromkeys(int(memory_id) for memory_id in memory_ids))
+    request = {"memory_ids": memory_ids}
+    _require_write_authorization(authorization, "purge_memories", request)
+    connection = _connect_db()
+    try:
+        connection.execute("PRAGMA secure_delete = ON")
+        connection.execute("BEGIN IMMEDIATE")
+        replay, prior_count = _prior_receipt(connection, authorization, "purge_memories")
+        if replay:
+            connection.commit()
+            return bool(prior_count)
+        tables = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")}
+        total = 0
+        for memory_id in memory_ids:
+            total += connection.execute("DELETE FROM memories WHERE id = ?",
+                                        (memory_id,)).rowcount
+            connection.execute("DELETE FROM memory_history WHERE memory_id = ?",
+                               (memory_id,))
+            if "memory_archive" in tables:
+                connection.execute("DELETE FROM memory_archive WHERE original_memory_id = ?",
+                                   (memory_id,))
+        _record_receipt(connection, authorization, "purge_memories", total)
+        _commit_authorized_write(connection, authorization, "purge_memories", None)
+        return total > 0
+    except Exception:
+        connection.rollback()
+        raise
     finally:
         connection.close()
 
@@ -830,6 +1055,12 @@ def delete_memory(memory_id, *, authorization=None):
 
     try:
 
+        connection.execute("BEGIN IMMEDIATE")
+        replay, prior_id = _prior_receipt(connection, authorization, "delete_memory")
+        if replay:
+            connection.commit()
+            return bool(prior_id)
+
         cursor = connection.cursor()
 
         cursor.execute("""
@@ -839,9 +1070,13 @@ def delete_memory(memory_id, *, authorization=None):
 
         deleted = cursor.rowcount > 0
 
-        connection.commit()
-
+        _record_receipt(connection, authorization, "delete_memory", int(deleted))
+        _commit_authorized_write(connection, authorization, "delete_memory", memory_id)
         return deleted
+
+    except Exception:
+        connection.rollback()
+        raise
 
     finally:
 

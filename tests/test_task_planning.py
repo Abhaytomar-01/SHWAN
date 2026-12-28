@@ -5,8 +5,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from memory import tasks
-from memory.authorization import authorize_memory_write
+from memory import tasks, database
+from tests.security_fixtures import approved_grant
 from assistant.intelligence.schemas import parse_plan, PlanValidationError
 from assistant.intelligence.engine import IntelligenceEngine
 from assistant import main as app
@@ -16,18 +16,20 @@ class TaskPlanningTests(unittest.TestCase):
     def test_persistence_and_matching(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "test.sqlite"
-            with patch.object(tasks, "connect_db", side_effect=lambda: sqlite3.connect(path)), \
+            with patch.object(database, "DATABASE_PATH", path), \
                  patch.object(tasks, "encrypt_value", side_effect=lambda s: "stored:" + s), \
                  patch.object(tasks, "decrypt_value", side_effect=lambda s: s.removeprefix("stored:")):
-                self.assertIn("Added task", tasks.handle_command("Add a task to buy milk"))
+                tasks.initialize_store()
+                with patch("builtins.input", return_value="yes"):
+                    self.assertIn("Added task", tasks.handle_command("Add a task to buy milk"))
                 due = (tasks.date.today() + tasks.timedelta(days=1)).isoformat()
-                grant = authorize_memory_write(
+                grant = approved_grant(
                     "add_task", {"text": "Buy milk tomorrow", "due_date": due, "recurrence": None},
-                    approved=True, source="test_fixture",
                 )
                 tasks.add_task("Buy milk tomorrow", due, authorization=grant)
                 self.assertIn("Which task", tasks.handle_command("I finished milk"))
-                self.assertIn("Marked task 1", tasks.handle_command("I finished task 1"))
+                with patch("builtins.input", return_value="yes"):
+                    self.assertIn("Marked task 1", tasks.handle_command("I finished task 1"))
                 self.assertEqual(len(tasks.list_tasks("pending")), 1)
                 done = tasks.list_tasks("done")[0]
                 self.assertTrue(done["created_at"] and done["completed_at"])

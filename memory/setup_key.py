@@ -1,5 +1,4 @@
 """First-time setup: python -m memory.setup_key"""
-import sqlite3
 
 import keyring
 from cryptography.fernet import Fernet
@@ -10,7 +9,7 @@ from memory import database
 def has_saved_memories():
     if not database.DATABASE_PATH.exists():
         return False
-    connection = sqlite3.connect(database.DATABASE_PATH)
+    connection = database.connect_db()
     try:
         return connection.execute("SELECT COUNT(*) FROM memories").fetchone()[0] > 0
     except sqlite3.OperationalError:

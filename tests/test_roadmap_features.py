@@ -6,8 +6,8 @@ from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from memory import tasks
-from memory.authorization import authorize_memory_write
+from memory import tasks, database
+from tests.security_fixtures import approved_grant
 from memory.v2.capture import recall
 from memory.v2.statements import relationship_answer
 from assistant import model_router as router
@@ -18,21 +18,20 @@ class RoadmapTests(unittest.TestCase):
     def test_recurring_task_creates_one_successor(self):
         with tempfile.TemporaryDirectory() as folder:
             db = Path(folder) / "tasks.sqlite"
-            with patch.object(tasks, "connect_db", side_effect=lambda: sqlite3.connect(db)), \
+            with patch.object(database, "DATABASE_PATH", db), \
                  patch.object(tasks, "encrypt_value", side_effect=lambda x: x), \
                  patch.object(tasks, "decrypt_value", side_effect=lambda x: x):
-                tasks.handle_command("Add a task to read due today every week")
-                grant = authorize_memory_write("finish_task", {"task_id": 1},
-                                               approved=True, source="test_fixture")
+                tasks.initialize_store()
+                with patch("builtins.input", return_value="yes"):
+                    tasks.handle_command("Add a task to read due today every week")
+                grant = approved_grant("finish_task", {"task_id": 1}, resource_id=1)
                 self.assertTrue(tasks.finish_task(1, authorization=grant))
                 pending = tasks.list_tasks("pending")
                 self.assertEqual(len(pending), 1)
                 self.assertEqual(pending[0]["due_date"], (date.today() + timedelta(days=7)).isoformat())
-                grant = authorize_memory_write("reopen_task", {"task_id": 1},
-                                               approved=True, source="test_fixture")
+                grant = approved_grant("reopen_task", {"task_id": 1}, resource_id=1)
                 self.assertTrue(tasks.reopen_task(1, authorization=grant))
-                grant = authorize_memory_write("finish_task", {"task_id": 1},
-                                               approved=True, source="test_fixture")
+                grant = approved_grant("finish_task", {"task_id": 1}, resource_id=1)
                 self.assertTrue(tasks.finish_task(1, authorization=grant))
                 self.assertEqual(len(tasks.list_tasks("pending")), 1)
 

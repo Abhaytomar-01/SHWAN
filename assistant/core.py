@@ -13,9 +13,9 @@ from assistant.intelligence import IntelligenceEngine, OllamaClient
 
 
 class SHWANCore:
-    def __init__(self, ollama_client=None, chat_model=None):
+    def __init__(self, ollama_client=None, chat_model=None, policy=None):
         self.registry = ToolRegistry()
-        self.policy = AutonomyPolicy()
+        self.policy = policy or AutonomyPolicy()
         self.permission_manager = PermissionManager(self.policy)
         self.approval_manager = ApprovalManager()
         register_builtin_tools(self.registry)

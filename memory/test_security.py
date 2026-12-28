@@ -9,7 +9,7 @@ from unittest.mock import patch
 from cryptography.fernet import Fernet
 
 from memory import database
-from memory.service import save_memory
+from memory.service import initialize_memory_store, save_memory, authorize_user_write
 
 
 class MemoryEncryptionTests(unittest.TestCase):
@@ -17,14 +17,16 @@ class MemoryEncryptionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, \
              patch.object(database, "DATABASE_PATH", Path(folder) / "test.db"), \
              patch.object(database, "_cipher", Fernet(Fernet.generate_key())):
-            connection = database._connect_db()
-            try:
-                database.create_tables(connection)
-            finally:
-                connection.close()
-
-            save_memory("security_test", "synthetic encryption fixture",
-                        approved=True, authorization_source="isolated_test")
+            initialize_memory_store()
+            request = dict(category="security_test", content="synthetic encryption fixture",
+                           embedding=None, memory_type=None, subject=None, status=None,
+                           attribute=None, value=None, source=None)
+            with patch("builtins.input", return_value="yes"):
+                grant = authorize_user_write(
+                    "save_memory", request, "Approve isolated security test operation?",
+                    source="isolated_test",
+                )
+            save_memory("security_test", "synthetic encryption fixture", authorization=grant)
             self.assertTrue(any(
                 row[2] == "synthetic encryption fixture"
                 for row in database.get_memories()

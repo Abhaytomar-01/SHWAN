@@ -9,6 +9,7 @@ from cryptography.fernet import Fernet
 import assistant.main as app
 from memory import database
 from memory.v2.capture import recall
+from memory.service import initialize_memory_store
 
 
 class ApprovalFlowTests(unittest.TestCase):
@@ -23,9 +24,7 @@ class ApprovalFlowTests(unittest.TestCase):
             patcher = patch.object(target, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        connection = database._connect_db()
-        database.create_tables(connection)
-        connection.close()
+        initialize_memory_store()
         app.rejected_proposals.clear()
 
     def say(self, message, attribute, value, *answers):
@@ -50,7 +49,7 @@ class ApprovalFlowTests(unittest.TestCase):
 
     def test_conflict_needs_approval_to_replace(self):
         self.say("My favourite game is GTA V", "favourite game", "GTA V", "y")
-        self.say("My favourite game is Chess", "favourite game", "Chess", "y", "n")
+        self.say("My favourite game is Chess", "favourite game", "Chess", "n")
         self.assertEqual(self.current(), ["GTA V"])
         app.rejected_proposals.clear()
         self.say("My favourite game is Chess", "favourite game", "Chess", "y", "y")
@@ -58,8 +57,8 @@ class ApprovalFlowTests(unittest.TestCase):
 
     def test_new_language_never_overwrites_silently(self):
         self.say("I'm learning Python", "learning", "Python", "y")
-        self.say("I'm learning Rust", "learning", "Rust", "y", "n")
-        self.assertEqual(self.current(), ["Python", "Rust"])
+        self.say("I'm learning Rust", "learning", "Rust", "n")
+        self.assertEqual(self.current(), ["Python"])
 
 
 class RecallTests(unittest.TestCase):

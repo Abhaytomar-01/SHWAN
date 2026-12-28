@@ -3,8 +3,12 @@ from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 import re
 
-from memory.database import _connect_db as connect_db, encrypt_value, decrypt_value
-from memory.authorization import authorize_memory_write, consume_memory_write_grant
+from memory import database
+from memory.database import encrypt_value, decrypt_value
+from memory.authorization import (
+    request_memory_write_approval, request_memory_maintenance_grant,
+    consume_memory_write_grant,
+)
 from security.audit import record_security_event
 
 
@@ -35,6 +39,36 @@ def _ensure_table(connection):
         connection.execute("ALTER TABLE tasks ADD COLUMN next_task_id INTEGER")
 
 
+def initialize_store():
+    """Create or migrate task tables during trusted application startup."""
+    request = {"schema_version": 1}
+    grant = request_memory_maintenance_grant(
+        "initialize_task_schema", request, reason="task_schema_initialization",
+    )
+    if not consume_memory_write_grant(
+        grant, "initialize_task_schema", request,
+    ):
+        raise PermissionError("A valid task schema authorization is required.")
+    with closing(database._connect_db()) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            _ensure_table(connection)
+            record_security_event("memory_write_commit_pending", operation="initialize_task_schema",
+                                  request_id=grant.request_id, grant_id=grant.grant_id,
+                                  decision="pending", source="maintenance")
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            record_security_event("memory_write_failed", operation="initialize_task_schema",
+                                  request_id=grant.request_id, grant_id=grant.grant_id,
+                                  decision="failed", reason_code="schema_exception",
+                                  source="maintenance")
+            raise
+    record_security_event("memory_write", operation="initialize_task_schema",
+                          request_id=grant.request_id, grant_id=grant.grant_id,
+                          decision="success", result="committed", source="maintenance")
+
+
 def add_task(text, due_date=None, recurrence=None, *, authorization=None):
     text = text.strip()
     if not text or len(text) > 1000:
@@ -51,22 +85,30 @@ def add_task(text, due_date=None, recurrence=None, *, authorization=None):
                               decision="denied", reason_code="missing_or_invalid_grant",
                               source="task_store")
         raise PermissionError("A valid one-use task authorization is required.")
-    with closing(connect_db()) as connection, connection:
-        _ensure_table(connection)
+    with closing(database._connect_db()) as connection:
+        connection.execute("BEGIN IMMEDIATE")
         now = _now()
         cursor = connection.execute(
             "INSERT INTO tasks (text, status, created_at, updated_at, due_date, recurrence) "
             "VALUES (?, 'pending', ?, ?, ?, ?)",
             (encrypt_value(text), now, now, due_date, recurrence),
         )
-        return cursor.lastrowid
+        task_id = cursor.lastrowid
+        record_security_event("memory_write_commit_pending", operation="add_task",
+                              subject_id=task_id, request_id=authorization.request_id,
+                              grant_id=authorization.grant_id, decision="pending",
+                              source=authorization.source)
+        connection.commit()
+    record_security_event("memory_write", operation="add_task", subject_id=task_id,
+                          request_id=authorization.request_id, grant_id=authorization.grant_id,
+                          decision="success", result="committed", source=authorization.source)
+    return task_id
 
 
 def list_tasks(status=None):
     if status not in (None, "pending", "done"):
         raise ValueError("Unknown task status.")
-    with closing(connect_db()) as connection, connection:
-        _ensure_table(connection)
+    with closing(database.connect_db()) as connection:
         rows = connection.execute(
             "SELECT id, text, status, created_at, updated_at, completed_at, due_date, recurrence FROM tasks"
             + (" WHERE status = ?" if status else "") + " ORDER BY id",
@@ -77,19 +119,21 @@ def list_tasks(status=None):
 
 
 def finish_task(task_id, *, authorization=None):
-    if not consume_memory_write_grant(authorization, "finish_task", {"task_id": task_id}):
+    if not consume_memory_write_grant(authorization, "finish_task", {"task_id": task_id},
+                                     resource_id=task_id):
         record_security_event("authorization_denied", operation="finish_task",
                               decision="denied", reason_code="missing_or_invalid_grant",
                               source="task_store")
         raise PermissionError("A valid one-use task authorization is required.")
-    with closing(connect_db()) as connection, connection:
-        _ensure_table(connection)
+    with closing(database._connect_db()) as connection:
+        connection.execute("BEGIN IMMEDIATE")
         now = _now()
         row = connection.execute(
             "SELECT text, due_date, recurrence, next_task_id FROM tasks WHERE id = ? AND status = 'pending'",
             (task_id,),
         ).fetchone()
         if row is None:
+            connection.rollback()
             return False
         cursor = connection.execute(
             "UPDATE tasks SET status = 'done', updated_at = ?, completed_at = ? "
@@ -108,22 +152,51 @@ def finish_task(task_id, *, authorization=None):
             )
             connection.execute("UPDATE tasks SET next_task_id = ? WHERE id = ?",
                                (next_task.lastrowid, task_id))
-        return cursor.rowcount == 1
+        updated = cursor.rowcount == 1
+        if updated:
+            record_security_event("memory_write_commit_pending", operation="finish_task",
+                                  subject_id=task_id, request_id=authorization.request_id,
+                                  grant_id=authorization.grant_id, decision="pending",
+                                  source=authorization.source)
+            connection.commit()
+        else:
+            connection.rollback()
+    if updated:
+        record_security_event("memory_write", operation="finish_task", subject_id=task_id,
+                              request_id=authorization.request_id,
+                              grant_id=authorization.grant_id, decision="success",
+                              result="committed", source=authorization.source)
+    return updated
 
 
 def reopen_task(task_id, *, authorization=None):
-    if not consume_memory_write_grant(authorization, "reopen_task", {"task_id": task_id}):
+    if not consume_memory_write_grant(authorization, "reopen_task", {"task_id": task_id},
+                                     resource_id=task_id):
         record_security_event("authorization_denied", operation="reopen_task",
                               decision="denied", reason_code="missing_or_invalid_grant",
                               source="task_store")
         raise PermissionError("A valid one-use task authorization is required.")
-    with closing(connect_db()) as connection, connection:
-        _ensure_table(connection)
+    with closing(database._connect_db()) as connection:
+        connection.execute("BEGIN IMMEDIATE")
         cursor = connection.execute(
             "UPDATE tasks SET status = 'pending', updated_at = ?, completed_at = NULL "
             "WHERE id = ? AND status = 'done'", (_now(), task_id),
         )
-        return cursor.rowcount == 1
+        updated = cursor.rowcount == 1
+        if updated:
+            record_security_event("memory_write_commit_pending", operation="reopen_task",
+                                  subject_id=task_id, request_id=authorization.request_id,
+                                  grant_id=authorization.grant_id, decision="pending",
+                                  source=authorization.source)
+            connection.commit()
+        else:
+            connection.rollback()
+    if updated:
+        record_security_event("memory_write", operation="reopen_task", subject_id=task_id,
+                              request_id=authorization.request_id,
+                              grant_id=authorization.grant_id, decision="success",
+                              result="committed", source=authorization.source)
+    return updated
 
 
 def split_due_date(text, today=None):
@@ -187,11 +260,15 @@ def handle_command(message):
             normalized_recurrence = recurrence
             if normalized_recurrence and not normalized_due:
                 normalized_due = date.today().isoformat()
-            grant = authorize_memory_write(
-                "add_task", dict(text=text, due_date=normalized_due,
-                                 recurrence=normalized_recurrence),
-                approved=True, source="explicit_task_request",
+            request = dict(text=text, due_date=normalized_due,
+                           recurrence=normalized_recurrence)
+            grant = request_memory_write_approval(
+                "add_task", request, f"Add this task: {text}",
+                spoken_prompt=f"Should I add this task: {text}?",
+                source="task_request",
             )
+            if grant is None:
+                return "Task not added."
             task_id = add_task(text, due, recurrence, authorization=grant)
         except ValueError:
             return "Please give the due date as today, tomorrow, or a valid YYYY-MM-DD."
@@ -199,8 +276,12 @@ def handle_command(message):
         return f"Added task {task_id}: {text}" + (f" ({suffix})." if suffix else ".")
     if action == "reopen":
         task_id = int(detail)
-        grant = authorize_memory_write("reopen_task", {"task_id": task_id},
-                                       approved=True, source="explicit_task_request")
+        grant = request_memory_write_approval(
+            "reopen_task", {"task_id": task_id}, f"Reopen task {task_id}?",
+            resource_id=task_id, source="task_request",
+        )
+        if grant is None:
+            return "Task reopen cancelled."
         return (f"Reopened task {detail}." if reopen_task(task_id, authorization=grant)
                 else "That task was not found among completed tasks.")
     pending = list_tasks("pending")
@@ -241,7 +322,11 @@ def handle_command(message):
                 "Which task number do you mean? Say 'I finished task " +
                 "' followed by the number. Matches are " + ", ".join(str(t["id"]) for t in matches))
     task = matches[0]
-    grant = authorize_memory_write("finish_task", {"task_id": task["id"]},
-                                   approved=True, source="explicit_task_request")
+    grant = request_memory_write_approval(
+        "finish_task", {"task_id": task["id"]}, f"Mark task {task['id']} as done?",
+        resource_id=task["id"], source="task_request",
+    )
+    if grant is None:
+        return "Task completion cancelled."
     return (f"Marked task {task['id']} as done." if finish_task(task["id"], authorization=grant)
             else "That task is no longer pending.")

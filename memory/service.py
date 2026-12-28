@@ -1,91 +1,176 @@
-"""Authorized memory write facade used by application request paths."""
+"""Trusted memory-service boundary for reads and authorized writes."""
 
 from memory import database
-from memory.authorization import authorize_memory_write
+from memory.authorization import (
+    request_memory_write_approval, request_memory_maintenance_grant,
+)
 from security.audit import record_security_event
 
 
-def _grant(operation, request, approved, source):
-    return authorize_memory_write(operation, request, approved=approved, source=source)
+def initialize_memory_store():
+    grant = request_memory_maintenance_grant(
+        "initialize_memory_schema", {"schema_version": 2},
+        reason="schema_initialization",
+    )
+    connection = database._connect_db()
+    try:
+        database.create_tables(connection, authorization=grant)
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def get_memories():
+    return database.get_memories()
+
+
+def get_structured_memories():
+    return database.get_structured_memories()
+
+
+def get_memories_without_embeddings():
+    return database.get_memories_without_embeddings()
+
+
+def get_memory_history(memory_id):
+    return database.get_memory_history(memory_id)
+
+
+def authorize_user_write(operation, request, prompt, *, resource_id=None,
+                         spoken_prompt=None, request_id=None, strong=False,
+                         source="typed"):
+    return request_memory_write_approval(
+        operation, request, prompt, resource_id=resource_id,
+        spoken_prompt=spoken_prompt, request_id=request_id, strong=strong, source=source,
+    )
+
+
+def _require_grant(authorization, operation):
+    if authorization is None:
+        raise PermissionError(f"Authorization is required for {operation}.")
+
+
+def _failed(authorization, operation):
+    record_security_event("memory_write_failed", operation=operation,
+                          request_id=authorization.request_id,
+                          grant_id=authorization.grant_id, decision="failed",
+                          reason_code="storage_exception", source=authorization.source)
 
 
 def save_memory(category, content, embedding=None, memory_type=None, subject=None,
                 status=None, attribute=None, value=None, source=None, *,
-                approved=False, authorization_source="user"):
-    request = dict(category=category, content=content, embedding=embedding,
-                   memory_type=memory_type, subject=subject, status=status,
-                   attribute=attribute, value=value, source=source)
-    grant = _grant("save_memory", request, approved, authorization_source)
-    if grant is None:
-        return None
-    result = database.save_memory(**request, authorization=grant)
-    record_security_event("memory_write", operation="save_memory",
-                          subject_id=result, decision="success", source=authorization_source)
-    return result
+                authorization):
+    _require_grant(authorization, "save_memory")
+    try:
+        return database.save_memory(
+            category, content, embedding, memory_type, subject, status,
+            attribute, value, source, authorization=authorization,
+        )
+    except Exception:
+        _failed(authorization, "save_memory")
+        raise
 
 
-def update_memory_metadata(memory_id, memory_type, subject, status, *,
-                           approved=False, authorization_source="user"):
-    request = dict(memory_id=memory_id, memory_type=memory_type,
-                   subject=subject, status=status)
-    grant = _grant("update_memory_metadata", request, approved, authorization_source)
-    if grant is None:
-        return False
-    result = database.update_memory_metadata(**request, authorization=grant)
-    if result:
-        record_security_event("memory_write", operation="update_metadata",
-                              subject_id=memory_id, decision="success", source=authorization_source)
-    return result
+def save_memory_with_replacements(category, content, embedding=None, memory_type=None,
+                                  subject=None, status=None, attribute=None, value=None,
+                                  source=None, replace_ids=(), *, authorization):
+    _require_grant(authorization, "save_memory_with_replacements")
+    try:
+        return database.save_memory_with_replacements(
+            category, content, embedding, memory_type, subject, status,
+            attribute, value, source, replace_ids, authorization=authorization,
+        )
+    except Exception:
+        _failed(authorization, "save_memory_with_replacements")
+        raise
 
 
-def update_memory_embedding(memory_id, embedding, *, approved=False,
-                            authorization_source="maintenance"):
-    request = dict(memory_id=memory_id, embedding=embedding)
-    grant = _grant("update_memory_embedding", request, approved, authorization_source)
-    if grant is None:
-        return False
-    database.update_memory_embedding(memory_id, embedding, authorization=grant)
-    record_security_event("memory_write", operation="update_embedding",
-                          subject_id=memory_id, decision="success", source=authorization_source)
-    return True
+def update_memory_statuses(updates, *, authorization):
+    _require_grant(authorization, "update_memory_statuses")
+    try:
+        return database.update_memory_statuses(updates, authorization=authorization)
+    except Exception:
+        _failed(authorization, "update_memory_statuses")
+        raise
+
+
+def update_memory_metadata(memory_id, memory_type, subject, status, *, authorization):
+    _require_grant(authorization, "update_memory_metadata")
+    try:
+        return database.update_memory_metadata(memory_id, memory_type, subject,
+                                               status, authorization=authorization)
+    except Exception:
+        _failed(authorization, "update_memory_metadata")
+        raise
+
+
+def update_memory_embedding(memory_id, embedding, *, authorization):
+    _require_grant(authorization, "update_memory_embedding")
+    try:
+        return database.update_memory_embedding(memory_id, embedding,
+                                                authorization=authorization)
+    except Exception:
+        _failed(authorization, "update_memory_embedding")
+        raise
 
 
 def update_memory_with_history(memory_id, new_category, new_content, new_embedding,
                                memory_type=None, subject=None, status=None, *,
-                               approved=False, authorization_source="user"):
-    request = dict(memory_id=memory_id, new_category=new_category,
-                   new_content=new_content, new_embedding=new_embedding,
-                   memory_type=memory_type, subject=subject, status=status)
-    grant = _grant("update_memory_with_history", request, approved, authorization_source)
-    if grant is None:
-        return False
-    result = database.update_memory_with_history(**request, authorization=grant)
-    if result:
-        record_security_event("memory_write", operation="update_with_history",
-                              subject_id=memory_id, decision="success", source=authorization_source)
-    return result
+                               authorization):
+    _require_grant(authorization, "update_memory_with_history")
+    try:
+        return database.update_memory_with_history(
+            memory_id, new_category, new_content, new_embedding, memory_type,
+            subject, status, authorization=authorization,
+        )
+    except Exception:
+        _failed(authorization, "update_memory_with_history")
+        raise
 
 
-def delete_memory(memory_id, *, approved=False, authorization_source="user"):
-    request = {"memory_id": memory_id}
-    grant = _grant("delete_memory", request, approved, authorization_source)
-    if grant is None:
-        return False
-    result = database.delete_memory(memory_id, authorization=grant)
-    record_security_event("memory_delete", operation="delete_memory",
-                          subject_id=memory_id, decision="success" if result else "not_found",
-                          source=authorization_source)
-    return result
+def delete_memory(memory_id, *, authorization):
+    _require_grant(authorization, "delete_memory")
+    try:
+        return database.delete_memory(memory_id, authorization=authorization)
+    except Exception:
+        _failed(authorization, "delete_memory")
+        raise
 
 
-def purge_memory(memory_id, *, approved=False, authorization_source="user"):
-    request = {"memory_id": memory_id}
-    grant = _grant("purge_memory", request, approved, authorization_source)
-    if grant is None:
-        return False
-    result = database.purge_memory(memory_id, authorization=grant)
-    record_security_event("memory_purge", operation="purge_memory",
-                          subject_id=memory_id, decision="success" if result else "not_found",
-                          source=authorization_source)
-    return result
+def purge_memory(memory_id, *, authorization):
+    _require_grant(authorization, "purge_memory")
+    try:
+        return database.purge_memory(memory_id, authorization=authorization)
+    except Exception:
+        _failed(authorization, "purge_memory")
+        raise
+
+
+def purge_memories(memory_ids, *, authorization):
+    _require_grant(authorization, "purge_memories")
+    try:
+        return database.purge_memories(memory_ids, authorization=authorization)
+    except Exception:
+        _failed(authorization, "purge_memories")
+        raise
+
+
+def update_memory_metadata_for_maintenance(memory_id, memory_type, subject, status, *, reason):
+    request = dict(memory_id=memory_id, memory_type=memory_type,
+                   subject=subject, status=status)
+    grant = request_memory_maintenance_grant(
+        "update_memory_metadata", request, resource_id=memory_id, reason=reason,
+    )
+    return update_memory_metadata(memory_id, memory_type, subject, status,
+                                  authorization=grant)
+
+
+def update_memory_embedding_for_maintenance(memory_id, embedding, *, reason):
+    request = dict(memory_id=memory_id, embedding=embedding)
+    grant = request_memory_maintenance_grant(
+        "update_memory_embedding", request, resource_id=memory_id, reason=reason,
+    )
+    return update_memory_embedding(memory_id, embedding, authorization=grant)
 

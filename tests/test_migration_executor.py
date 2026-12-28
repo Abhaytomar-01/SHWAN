@@ -7,7 +7,7 @@ from memory.v2.migration_executor import (
     apply_migration,
     restore_archived_memory,
 )
-from memory.authorization import authorize_memory_write
+from tests.security_fixtures import approved_grant
 
 
 def encrypt(value):
@@ -126,16 +126,15 @@ class MigrationExecutorTests(unittest.TestCase):
         self.connection.commit()
 
     def apply_approved_migration(self):
-        grant = authorize_memory_write(
-            "apply_memory_migration", {"migration": "v2_cleanup"},
-            approved=True, source="test_fixture",
+        grant = approved_grant(
+            "apply_memory_migration", {"migration": "v2_cleanup"}, strong=True,
         )
         return apply_migration(self.connection, encrypt, decrypt, authorization=grant)
 
     def restore_approved_archive(self, memory_id):
-        grant = authorize_memory_write(
+        grant = approved_grant(
             "restore_archived_memory", {"memory_id": memory_id},
-            approved=True, source="test_fixture",
+            resource_id=memory_id, strong=True,
         )
         return restore_archived_memory(self.connection, memory_id, authorization=grant)
 

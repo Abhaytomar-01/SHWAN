@@ -1,11 +1,13 @@
 
 from dataclasses import dataclass
 from typing import Any
+from uuid import uuid4
 
 from tools.registry import ToolRegistry
 from tools.permissions import PermissionManager, PermissionStatus
 from tools.approval import ApprovalManager, ApprovalGrant
 from security.audit import record_security_event
+from tools.policy import POLICY_VERSION
 
 
 @dataclass
@@ -138,8 +140,10 @@ class ActionEngine:
         if not valid:
             return None
 
+        request_id = uuid4().hex
         decision = self.permission_manager.evaluate(
-            tool.permission_level, tool.risk, operation=tool_name
+            tool.permission_level, tool.risk, operation=tool_name,
+            request_id=request_id,
         )
 
         if decision.status == PermissionStatus.ALLOWED:
@@ -160,7 +164,10 @@ class ActionEngine:
             return self.approval_manager.request_approval(
                 tool_name,
                 arguments,
-                approval_level
+                approval_level,
+                policy_mode=self.permission_manager.policy.mode.value,
+                policy_version=POLICY_VERSION,
+                request_id=request_id,
             )
 
         except (TypeError, ValueError):
@@ -188,7 +195,11 @@ class ActionEngine:
         # 1. Check tool registration.
 
         tool = self.registry.get(tool_name)
+        request_id = (approval_grant.request_id
+                      if isinstance(approval_grant, ApprovalGrant) else uuid4().hex)
         record_security_event("action_requested", operation=tool_name,
+                              request_id=request_id,
+                              grant_id=approval_grant.grant_id if approval_grant else None,
                               source="action_engine",
                               policy_mode=self.permission_manager.policy.mode.value)
 
@@ -219,13 +230,15 @@ class ActionEngine:
         # 3. Evaluate permissions.
 
         decision = self.permission_manager.evaluate(
-            tool.permission_level, tool.risk, operation=tool_name
+            tool.permission_level, tool.risk, operation=tool_name,
+            request_id=request_id,
         )
 
         # 4. Enforce approval requirements.
 
         if decision.status == PermissionStatus.ALLOWED:
-
+            if approval_grant is not None:
+                self.approval_manager.discard(approval_grant)
             pass
 
         elif decision.status in (
@@ -247,7 +260,9 @@ class ActionEngine:
                 approval_grant,
                 tool_name,
                 arguments,
-                self._approval_level(tool.permission_level, decision.status)
+                self._approval_level(tool.permission_level, decision.status),
+                policy_mode=self.permission_manager.policy.mode.value,
+                policy_version=POLICY_VERSION,
             )
 
             if not approved:
@@ -275,8 +290,16 @@ class ActionEngine:
 
         try:
 
+            record_security_event("action_execution_started", operation=tool_name,
+                                  request_id=approval_grant.request_id if approval_grant else None,
+                                  grant_id=approval_grant.grant_id if approval_grant else None,
+                                  decision="started", source="action_engine",
+                                  policy_mode=self.permission_manager.policy.mode.value,
+                                  policy_version=POLICY_VERSION)
             result = tool.handler(**arguments)
             record_security_event("action_executed", operation=tool_name,
+                                  request_id=approval_grant.request_id if approval_grant else None,
+                                  grant_id=approval_grant.grant_id if approval_grant else None,
                                   decision="success", source="action_engine",
                                   policy_mode=self.permission_manager.policy.mode.value)
 
@@ -288,6 +311,8 @@ class ActionEngine:
 
         except Exception:
             record_security_event("action_failed", operation=tool_name,
+                                  request_id=approval_grant.request_id if approval_grant else None,
+                                  grant_id=approval_grant.grant_id if approval_grant else None,
                                   decision="failed", reason_code="handler_exception",
                                   source="action_engine",
                                   policy_mode=self.permission_manager.policy.mode.value)

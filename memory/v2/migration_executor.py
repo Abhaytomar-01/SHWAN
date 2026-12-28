@@ -4,7 +4,7 @@ import sqlite3
 from datetime import datetime, timezone
 
 from memory import database
-from memory.authorization import authorize_memory_write, consume_memory_write_grant
+from memory.authorization import request_memory_write_approval, consume_memory_write_grant
 from security.audit import record_security_event
 
 
@@ -220,6 +220,10 @@ def apply_migration(connection, encrypt, decrypt, *, authorization=None):
         raise PermissionError("A one-use authorization is required for migration.")
 
     try:
+        record_security_event("maintenance_started", operation="apply_memory_migration",
+                              request_id=authorization.request_id,
+                              grant_id=authorization.grant_id, decision="started",
+                              source=authorization.source)
         connection.execute("BEGIN IMMEDIATE")
 
         create_archive_table(connection)
@@ -286,6 +290,11 @@ def apply_migration(connection, encrypt, decrypt, *, authorization=None):
 
         connection.commit()
 
+        record_security_event("maintenance_completed", operation="apply_memory_migration",
+                              request_id=authorization.request_id,
+                              grant_id=authorization.grant_id, decision="success",
+                              source=authorization.source)
+
         return {
             "status": "success",
             "archived": len(ARCHIVE_REASONS),
@@ -296,15 +305,21 @@ def apply_migration(connection, encrypt, decrypt, *, authorization=None):
 
     except Exception:
         connection.rollback()
+        record_security_event("maintenance_failed", operation="apply_memory_migration",
+                              request_id=authorization.request_id,
+                              grant_id=authorization.grant_id, decision="failed",
+                              reason_code="migration_exception", source=authorization.source)
         raise
 
 
-def execute_live_migration(*, approved=False):
-    """Execute against SHWAN's real database after explicit operator approval."""
+def execute_live_migration():
+    """Execute against SHWAN's real database after typed strong approval."""
 
-    grant = authorize_memory_write(
-        "apply_memory_migration", {"migration": "v2_cleanup"},
-        approved=approved, source="explicit_migration_approval",
+    request = {"migration": "v2_cleanup"}
+    grant = request_memory_write_approval(
+        "apply_memory_migration", request,
+        "Apply the reversible Memory Engine v2 cleanup: archive selected duplicate records and repair two structured records?",
+        strong=True, source="explicit_migration_approval",
     )
     if grant is None:
         return {"status": "not_approved"}
@@ -325,7 +340,8 @@ def execute_live_migration(*, approved=False):
 
 def restore_archived_memory(connection, memory_id, *, authorization=None):
     if not consume_memory_write_grant(
-        authorization, "restore_archived_memory", {"memory_id": memory_id}
+        authorization, "restore_archived_memory", {"memory_id": memory_id},
+        resource_id=memory_id,
     ):
         record_security_event("authorization_denied", operation="restore_archived_memory",
                               subject_id=memory_id, decision="denied",
@@ -341,6 +357,10 @@ def restore_archived_memory(connection, memory_id, *, authorization=None):
     if not table_exists:
         raise ValueError("Archive table does not exist.")
 
+    record_security_event("maintenance_started", operation="restore_archived_memory",
+                          subject_id=memory_id, request_id=authorization.request_id,
+                          grant_id=authorization.grant_id, decision="started",
+                          source=authorization.source)
     connection.execute("BEGIN IMMEDIATE")
 
     try:
@@ -378,9 +398,17 @@ def restore_archived_memory(connection, memory_id, *, authorization=None):
         """, (memory_id,))
 
         connection.commit()
+        record_security_event("memory_write", operation="restore_archived_memory",
+                              subject_id=memory_id, request_id=authorization.request_id,
+                              grant_id=authorization.grant_id, decision="success",
+                              result="committed", source=authorization.source)
 
     except Exception:
         connection.rollback()
+        record_security_event("maintenance_failed", operation="restore_archived_memory",
+                              subject_id=memory_id, request_id=authorization.request_id,
+                              grant_id=authorization.grant_id, decision="failed",
+                              reason_code="restore_exception", source=authorization.source)
         raise
 
     return True

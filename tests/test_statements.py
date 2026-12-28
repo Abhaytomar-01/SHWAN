@@ -41,7 +41,7 @@ class StatementTests(unittest.TestCase):
 
 
 def setUpModule():
-    patcher = patch.object(app, "approved_to_save", return_value=True)
+    patcher = patch.object(app, "authorize_user_write", return_value=object())
     patcher.start()
     unittest.addModuleCleanup(patcher.stop)
 

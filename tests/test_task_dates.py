@@ -5,8 +5,8 @@ from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from memory import tasks
-from memory.authorization import authorize_memory_write
+from memory import tasks, database
+from tests.security_fixtures import approved_grant
 
 
 class TaskDateTests(unittest.TestCase):
@@ -26,23 +26,24 @@ class TaskDateTests(unittest.TestCase):
                              "text TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, "
                              "updated_at TEXT NOT NULL, completed_at TEXT)")
                 conn.execute("INSERT INTO tasks VALUES (1, 'old task', 'pending', 'a', 'a', NULL)")
-            with patch.object(tasks, "connect_db", side_effect=lambda: sqlite3.connect(path)), \
+            with patch.object(database, "DATABASE_PATH", path), \
                  patch.object(tasks, "encrypt_value", side_effect=lambda s: s), \
                  patch.object(tasks, "decrypt_value", side_effect=lambda s: s):
+                tasks.initialize_store()
                 self.assertIsNone(tasks.list_tasks()[0]["due_date"])
-                self.assertIn("due", tasks.handle_command("Add a task to pay rent due today"))
+                with patch("builtins.input", return_value="yes"):
+                    self.assertIn("due", tasks.handle_command("Add a task to pay rent due today"))
                 self.assertIn("pay rent", tasks.handle_command("What's due today?"))
                 due = (date.today() - timedelta(days=1)).isoformat()
-                grant = authorize_memory_write(
+                grant = approved_grant(
                     "add_task", {"text": "Past task", "due_date": due, "recurrence": None},
-                    approved=True, source="test_fixture",
                 )
                 tasks.add_task("Past task", due, authorization=grant)
                 self.assertIn("Past task", tasks.handle_command("What's overdue?"))
-                grant = authorize_memory_write("finish_task", {"task_id": 2},
-                                               approved=True, source="test_fixture")
+                grant = approved_grant("finish_task", {"task_id": 2}, resource_id=2)
                 self.assertTrue(tasks.finish_task(2, authorization=grant))
-                self.assertIn("Reopened task 2", tasks.handle_command("Reopen task 2"))
+                with patch("builtins.input", return_value="yes"):
+                    self.assertIn("Reopened task 2", tasks.handle_command("Reopen task 2"))
                 self.assertIsNone(tasks.list_tasks("pending")[1]["completed_at"])
 
 
