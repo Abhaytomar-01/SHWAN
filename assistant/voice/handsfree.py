@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import time
 import wave
 
 from . import devices, stt
@@ -35,6 +36,18 @@ def wake_command(text):
 
 def is_sleep(text):
     return bool(SLEEP.fullmatch(text.strip()))
+
+
+def is_speaker_echo(text, spoken, *, seconds_since_playback):
+    """Ignore short verbatim fragments just after speaker playback."""
+    if not spoken or not 0 <= seconds_since_playback <= 5:
+        return False
+    words = re.findall(r"\w+", text.casefold())
+    output = re.findall(r"\w+", spoken.casefold())
+    if not 2 <= len(words) <= 6:
+        return False
+    edge = output[:8] + ["__boundary__"] + output[-8:]
+    return any(edge[i:i + len(words)] == words for i in range(len(edge) - len(words) + 1))
 
 
 def loud_enough(data, threshold):
@@ -147,12 +160,15 @@ def transcribe_pcm(pcm, language, *, wake=False):
 def run(handle, is_exit, speaker, language):
     """Listen for a wake phrase, then accept turns until sleep or inactivity."""
     active = False
+    last_spoken = ""
+    playback_ended = 0.0
     print('Hands-free voice mode. Say "hey Shwan", "hi Shwan", or "listen".')
     print('Say "stop listening" or "go to sleep" to end the conversation.')
     print('Say "stop Shwan" or "stop speaking" to interrupt a reply.')
     print("Press Ctrl+C to leave hands-free mode.")
     try:
         while True:
+            listen_started = time.monotonic()
             if active:
                 pcm = record_utterance(wait_seconds=18)
             else:
@@ -171,6 +187,10 @@ def run(handle, is_exit, speaker, language):
                 print("[Checking wake phrase]")
             text = transcribe_pcm(pcm, language if active else "en", wake=not active).strip()
             if not text:
+                continue
+            if is_speaker_echo(text, last_spoken,
+                               seconds_since_playback=listen_started - playback_ended):
+                print("[Ignored likely speaker echo]")
                 continue
             if not active:
                 command = wake_command(text)
@@ -203,6 +223,8 @@ def run(handle, is_exit, speaker, language):
                         stopped = speaker.speak(
                             reply, language=reply_language(reply, language), interruptible=True
                         )
+                        last_spoken = reply
+                        playback_ended = time.monotonic()
                         if stopped:
                             print("[Speech interrupted. Please say your next request.]")
                     except Exception as error:

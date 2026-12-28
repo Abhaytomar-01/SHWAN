@@ -2,7 +2,7 @@
 import tempfile
 from pathlib import Path
 
-from . import audio, stt, tts
+from . import audio, confirm, stt, tts
 from assistant.voice_language import default_language, reply_language
 
 
@@ -22,6 +22,22 @@ def run(handle, is_exit, *, hands_free=False):
         speaker = None
 
     language = default_language()
+
+    def ask(question):
+        from . import handsfree
+        asker = confirm.make_asker(
+            speaker, language, handsfree.record_utterance, handsfree.transcribe_pcm
+        )
+        return asker(question)
+
+    confirm.ask = ask
+    try:
+        _listen(handle, is_exit, speaker, language, hands_free)
+    finally:
+        confirm.ask = None
+
+
+def _listen(handle, is_exit, speaker, language, hands_free):
     if hands_free:
         from . import handsfree
         try:

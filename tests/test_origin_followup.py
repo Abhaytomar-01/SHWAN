@@ -24,5 +24,11 @@ class OriginFollowupTests(unittest.TestCase):
         self.assertFalse(is_origin_followup("Why?", [{"role": "user", "content": "What time is it?"}]))
 
 
+def setUpModule():
+    patcher = patch.object(app, "approved_to_save", return_value=True)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
 if __name__ == "__main__":
     unittest.main()

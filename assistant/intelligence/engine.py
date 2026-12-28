@@ -67,6 +67,8 @@ class IntelligenceEngine:
 
         if plan.kind == "response":
             return IntelligenceResult(True, plan.response, "response", plan=plan)
+        if plan.kind == "question":
+            return IntelligenceResult(True, plan.response, "question", plan=plan)
 
         records = []
         done = []
@@ -100,6 +102,9 @@ class IntelligenceEngine:
                 )
             except Exception:
                 break
+            if current.kind == "question":
+                return IntelligenceResult(True, current.response, "question",
+                                          plan=current, execution_records=records)
             if current.kind != "tool_plan":
                 break
 

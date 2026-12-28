@@ -19,11 +19,13 @@ class TextEditNoteTests(unittest.TestCase):
 
     def test_followup_uses_existing_tool(self):
         core = Mock()
-        core.execute_tool.return_value = SimpleNamespace(success=True, message="")
+        core.action_engine.execute.return_value = SimpleNamespace(success=True, message="")
         messages = []
         self.assertIn("What should", app._handle_message(core, messages, "Open notepad and write this"))
         self.assertIn("Created", app._handle_message(core, messages, "Meeting at five."))
-        core.execute_tool.assert_called_once_with("write_note", {"text": "Meeting at five."})
+        core.action_engine.execute.assert_called_once_with(
+            "write_note", {"text": "Meeting at five."},
+            approval_grant=core.action_engine.request_approval.return_value)
 
     @patch.object(mac, "_run")
     def test_text_is_passed_as_argument(self, run):

@@ -42,6 +42,12 @@ def parse_plan(raw: str, *, max_steps: int = 5) -> TaskPlan:
             raise PlanValidationError("A response plan needs non-empty response text.")
         return TaskPlan(kind="response", response=response.strip())
 
+    if kind == "question":
+        question = payload.get("question") or payload.get("response")
+        if not isinstance(question, str) or not question.strip():
+            raise PlanValidationError("A question plan needs non-empty question text.")
+        return TaskPlan(kind="question", response=question.strip())
+
     if kind != "tool_plan":
         raise PlanValidationError("Unknown plan type.")
 

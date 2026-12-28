@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from assistant.voice import confirm as voice_confirm
 from tools.permissions import PermissionLevel
 
 
@@ -80,6 +81,22 @@ class ApprovalManager:
         except (TypeError, ValueError):
             raise ValueError("Action arguments cannot be safely serialized.")
 
+        # In voice mode, opening an app and writing a new note are approved
+        # by voice. Reminders, searches and deletions are still typed.
+        if tool_name in ("open_app", "write_note") \
+                and permission_level == PermissionLevel.RESTRICTED and voice_confirm.ask:
+            if tool_name == "open_app":
+                question = f"Should I open {arguments.get('name')}?"
+            else:
+                text = str(arguments.get("text", ""))
+                print(f"\nText to write:\n{text}")
+                question = (f"Should I write this in TextEdit: {text}?" if len(text) <= 150
+                            else "Should I write the text shown on screen in TextEdit?")
+            if not voice_confirm.ask(question):
+                print("Action rejected.")
+                return None
+            return self._issue_grant(tool_name, request_hash, permission_level)
+
         print("\n========== ACTION APPROVAL ==========")
         print(f"Tool: {tool_name}")
         print(f"Arguments: {json.dumps(arguments, indent=2)}")
@@ -103,6 +120,9 @@ class ApprovalManager:
                 print("Strong confirmation rejected.")
                 return None
 
+        return self._issue_grant(tool_name, request_hash, permission_level)
+
+    def _issue_grant(self, tool_name, request_hash, permission_level):
         token = secrets.token_urlsafe(32)
 
         grant = ApprovalGrant(

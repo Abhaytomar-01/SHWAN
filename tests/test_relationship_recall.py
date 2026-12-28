@@ -29,5 +29,11 @@ class RelationshipRecallTests(unittest.TestCase):
         self.assertEqual(len(records), 1)
 
 
+def setUpModule():
+    patcher = patch.object(app, "approved_to_save", return_value=True)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
 if __name__ == "__main__":
     unittest.main()

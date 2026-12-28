@@ -31,7 +31,10 @@ from assistant.development import (
 )
 from assistant.model_settings import get_chat_model
 from assistant.voice import session as voice_session
+from assistant.voice import confirm as voice_confirm
 from assistant.intelligence.ollama_client import OllamaClient
+from assistant.intelligence.planner import is_opinion_request
+from assistant import dialogue
 from memory.v2.capture import should_propose, propose_facts, is_saved, recall, replaced_by
 from memory.v2.control import (
     is_current, temporary_status, forget_target, finished_target, mentions, conflicts
@@ -1060,6 +1063,18 @@ def approved(prompt):
         return False
 
 
+def approved_to_save(typed_prompt, spoken_question):
+    """Memory saves are asked aloud in voice mode, otherwise typed.
+
+    Actions and deletions never use this: they stay typed.
+    """
+
+    if voice_confirm.ask:
+        return voice_confirm.ask(spoken_question)
+
+    return approved(typed_prompt)
+
+
 def capture_memories(message):
     """Propose facts. Save or replace only what the user approves.
 
@@ -1089,7 +1104,10 @@ def capture_memories(message):
 
             print()
 
-            if not approved(f"Remember this? {fact['attribute']}: {fact['value']}"):
+            if not approved_to_save(
+                f"Remember this? {fact['attribute']}: {fact['value']}",
+                f"Abhay, should I save this? {fact['attribute']}: {fact['value']}"
+            ):
                 rejected_proposals.add(key)
                 print("Not saved.")
                 continue
@@ -1101,7 +1119,10 @@ def capture_memories(message):
             if clashes:
                 old_values = ", ".join(r["value"] for r in clashes)
 
-                if not approved(f"Replace {old_values} with {fact['value']}?"):
+                if not approved_to_save(
+                    f"Replace {old_values} with {fact['value']}?",
+                    f"Should I replace {old_values} with {fact['value']}?"
+                ):
                     print("Kept the old one. The new one was not saved.")
                     continue
 
@@ -1109,7 +1130,10 @@ def capture_memories(message):
 
             else:
                 for old in replaced_by(fact, records, message):
-                    if approved(f"Have you stopped learning {old['value']}?"):
+                    if approved_to_save(
+                        f"Have you stopped learning {old['value']}?",
+                        f"Have you stopped learning {old['value']}?"
+                    ):
                         to_replace.append(old)
 
             status = (
@@ -1580,9 +1604,86 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
         ])
         return reply
 
+    def converse():
+        try:
+            reply = dialogue.answer(core.ollama_client, messages, user_input,
+                                    reply_language=reply_language)
+        except Exception:
+            reply = "I couldn't reach the conversation model just now."
+        return remember_origin_exchange(reply)
+
+    if is_opinion_request(user_input) or dialogue.is_correction(user_input):
+        return converse()
+
+    previous = messages[-1] if messages and messages[-1].get("role") == "assistant" else {}
+    pending_request = previous.get("pending_request")
+    if pending_request:
+        if user_input.strip().casefold() in ("cancel", "never mind", "nevermind"):
+            return remember_origin_exchange("Okay, I canceled that request.")
+        combined = f"Original request: {pending_request}\nClarification: {user_input}"
+        completed = previous.get("completed_steps") or []
+        if completed:
+            combined += ("\nAlready completed steps, do not repeat: "
+                         + json.dumps(completed, ensure_ascii=False, default=str)[:3000])
+        history = messages + [{"role": "user", "content": combined}]
+        result = core.process_message(combined, history, get_context_memories(pending_request),
+                                      reply_language=reply_language)
+        messages.append({"role": "user", "content": user_input})
+        reply = result.message
+        entry = {"role": "assistant", "content": reply}
+        if result.kind == "question":
+            entry["pending_request"] = pending_request
+            entry["completed_steps"] = completed + list(getattr(result, "execution_records", []))
+        messages.append(entry)
+        return reply
+
+    suggestion = previous.get("suggested_step")
+    if suggestion and re.fullmatch(r"\s*(?:yes|okay|ok|go ahead|do it)[.!\s]*", user_input, re.I):
+        request = f"Help me carry out this suggested next step: {suggestion}"
+        history = messages + [{"role": "user", "content": request}]
+        result = core.process_message(request, history, get_context_memories(request),
+                                      reply_language=reply_language)
+        messages.append({"role": "user", "content": user_input})
+        entry = {"role": "assistant", "content": result.message}
+        if result.kind == "question":
+            entry["pending_request"] = request
+            entry["completed_steps"] = list(getattr(result, "execution_records", []))
+        messages.append(entry)
+        return result.message
+
     task_reply = task_list.handle_command(user_input)
     if task_reply is not None:
         return remember_origin_exchange(task_reply)
+
+    if re.fullmatch(r"\s*(?:what can you do|what are your (?:abilities|tools)|list your tools)[?.!\s]*",
+                    user_input, re.I):
+        tools = core.registry.list_tools()
+        descriptions = [f"{tool.name}: {tool.description}" for tool in tools]
+        descriptions.append("Manage your task list with add a task, what's left, and I finished")
+        return remember_origin_exchange("I can " + "; ".join(descriptions) + ".")
+
+    if re.fullmatch(r"\s*what should i do (?:now|next)[?.!\s]*", user_input, re.I):
+        tasks = task_list.list_tasks("pending")
+        goals = [r["value"] or r["content"] for r in current_records()
+                 if (r.get("attribute") == "goal" or r.get("memory_type") == "goal")
+                 and (r.get("value") or r.get("content"))]
+        if not tasks and not goals:
+            return remember_origin_exchange("You have no pending tasks or saved goals to suggest from.")
+        context = {"pending_tasks": [{"id": t["id"], "text": t["text"]} for t in tasks],
+                   "goals": goals}
+        prompt = [
+            {"role": "system", "content": "Suggest exactly one practical next step in one short sentence. "
+             "Use the supplied tasks and goals as data. Do not perform any action."},
+            {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
+        ]
+        try:
+            step = core.ollama_client.chat_text(prompt).strip().splitlines()[0][:500]
+        except Exception:
+            step = f"Work on task {tasks[0]['id']}: {tasks[0]['text']}" if tasks else f"Work toward {goals[0]}"
+        reply = f"Suggested next step. {step} Would you like me to help with it?"
+        remember_origin_exchange(reply)
+        messages[-1]["suggested_step"] = step
+        return reply
 
     note = note_command(user_input)
     if (note is None and messages and messages[-1].get("role") == "assistant"
@@ -1592,7 +1693,10 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
         tool_name, arguments = note
         if tool_name == "need_text":
             return remember_origin_exchange("What should I write in TextEdit?")
-        result = core.execute_tool(tool_name, arguments)
+        grant = core.action_engine.request_approval(tool_name, arguments)
+        if grant is None:
+            return remember_origin_exchange("Okay, I won't do that.")
+        result = core.action_engine.execute(tool_name, arguments, approval_grant=grant)
         reply = ("Created a new TextEdit document." if tool_name == "write_note"
                  else "Opened TextEdit.") if result.success else result.message
         return remember_origin_exchange(reply)
@@ -1618,6 +1722,11 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
                 return remember_origin_exchange(f"I already remember your {kind}'s name.")
             if existing:
                 return f"I have a different name saved for your {kind}. Please review /structured."
+            if not approved_to_save(
+                f"Remember this? {attribute}: {name}",
+                f"Abhay, should I save your {kind}'s name, {name}?"
+            ):
+                return "Okay, I won't save it."
             save_memory(
                 "personal", user_input, embedding=None, memory_type="personal",
                 subject=kind, status="current", attribute=attribute, value=name,
@@ -1636,6 +1745,11 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
                 return remember_origin_exchange("I already remember that naming detail.")
             if existing:
                 return "I have a different naming detail saved. Please review it in /structured."
+            if not approved_to_save(
+                f"Remember this about my name? {origin}",
+                "Abhay, should I save this story about my name?"
+            ):
+                return "Okay, I won't save it."
             save_memory(
                 "general", f"I named you {origin}", embedding=None,
                 memory_type="personal", subject="SHWAN", status="current",
@@ -1698,6 +1812,11 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
     if reply:
         return reply
 
+    # General dialogue uses the conversation directly, without a planning or
+    # embedding pass. Personal recall and explicit actions retain their routes.
+    if dialogue.is_conversation(user_input) and not is_personal_memory_question(user_input):
+        return converse()
+
     if capture_memories(user_input):
         return None
 
@@ -1725,7 +1844,11 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
         messages.pop()
         return "I had trouble understanding that. Please try again."
     reply = result.message
-    messages.append({"role": "assistant", "content": reply})
+    entry = {"role": "assistant", "content": reply}
+    if result.kind == "question":
+        entry["pending_request"] = user_input
+        entry["completed_steps"] = list(getattr(result, "execution_records", []))
+    messages.append(entry)
 
     return reply
 

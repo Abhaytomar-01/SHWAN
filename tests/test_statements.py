@@ -40,5 +40,11 @@ class StatementTests(unittest.TestCase):
             self.assertIn("don't know", app._handle_message(None, [], "Why are you named SHWAN?"))
 
 
+def setUpModule():
+    patcher = patch.object(app, "approved_to_save", return_value=True)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
 if __name__ == "__main__":
     unittest.main()
