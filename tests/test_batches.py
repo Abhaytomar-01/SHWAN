@@ -9,6 +9,7 @@ from cryptography.fernet import Fernet
 
 from assistant.core import SHWANCore
 from memory import database
+from memory.service import save_memory, update_memory_with_history, purge_memory
 from memory.v2.control import (conflicts, finished_target, forget_target, is_current,
                                mentions, temporary_status)
 from memory.v2.retrieval import retrieve
@@ -41,12 +42,15 @@ class MemoryControlTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, \
              patch.object(database, "DATABASE_PATH", Path(folder) / "t.db"), \
              patch.object(database, "_cipher", Fernet(Fernet.generate_key())):
-            connection = database.connect_db()
+            connection = database._connect_db()
             database.create_tables(connection)
             connection.close()
-            memory_id = database.save_memory("personal", "old")
-            database.update_memory_with_history(memory_id, "personal", "new", [0.1])
-            self.assertTrue(database.purge_memory(memory_id))
+            memory_id = save_memory("personal", "old", approved=True,
+                                    authorization_source="test_fixture")
+            update_memory_with_history(memory_id, "personal", "new", [0.1],
+                                       approved=True, authorization_source="test_fixture")
+            self.assertTrue(purge_memory(memory_id, approved=True,
+                                         authorization_source="test_fixture"))
             self.assertEqual(database.get_structured_memories(), [])
             self.assertEqual(database.get_memory_history(memory_id), [])
 

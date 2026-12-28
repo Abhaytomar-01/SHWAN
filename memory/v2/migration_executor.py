@@ -4,6 +4,8 @@ import sqlite3
 from datetime import datetime, timezone
 
 from memory import database
+from memory.authorization import authorize_memory_write, consume_memory_write_grant
+from security.audit import record_security_event
 
 
 EXPECTED_IDS = set(range(1, 20))
@@ -206,8 +208,16 @@ def _write_history(
     ))
 
 
-def apply_migration(connection, encrypt, decrypt):
+def apply_migration(connection, encrypt, decrypt, *, authorization=None):
     """Apply the approved migration atomically."""
+
+    if not consume_memory_write_grant(
+        authorization, "apply_memory_migration", {"migration": "v2_cleanup"}
+    ):
+        record_security_event("authorization_denied", operation="apply_memory_migration",
+                              decision="denied", reason_code="missing_or_invalid_grant",
+                              source="migration_executor")
+        raise PermissionError("A one-use authorization is required for migration.")
 
     try:
         connection.execute("BEGIN IMMEDIATE")
@@ -289,23 +299,39 @@ def apply_migration(connection, encrypt, decrypt):
         raise
 
 
-def execute_live_migration():
-    """Execute against SHWAN's real database."""
+def execute_live_migration(*, approved=False):
+    """Execute against SHWAN's real database after explicit operator approval."""
 
-    connection = database.connect_db()
+    grant = authorize_memory_write(
+        "apply_memory_migration", {"migration": "v2_cleanup"},
+        approved=approved, source="explicit_migration_approval",
+    )
+    if grant is None:
+        return {"status": "not_approved"}
+
+    connection = database._connect_db()
 
     try:
         result = apply_migration(
             connection,
             database.encrypt_value,
             database.decrypt_value,
+            authorization=grant,
         )
         return result
     finally:
         connection.close()
 
 
-def restore_archived_memory(connection, memory_id):
+def restore_archived_memory(connection, memory_id, *, authorization=None):
+    if not consume_memory_write_grant(
+        authorization, "restore_archived_memory", {"memory_id": memory_id}
+    ):
+        record_security_event("authorization_denied", operation="restore_archived_memory",
+                              subject_id=memory_id, decision="denied",
+                              reason_code="missing_or_invalid_grant",
+                              source="migration_executor")
+        raise PermissionError("A one-use authorization is required to restore an archive.")
     table_exists = connection.execute("""
         SELECT 1
         FROM sqlite_master

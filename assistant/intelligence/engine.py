@@ -41,7 +41,9 @@ class IntelligenceEngine:
             return {**record, "status": "rejected", "reason": "Tool is not registered."}
 
         # Core-owned permission decision. The model cannot issue grants.
-        decision = self.permission_manager.evaluate(tool.permission_level)
+        decision = self.permission_manager.evaluate(
+            tool.permission_level, tool.risk, operation=action.tool_name
+        )
         grant = None
         if decision.status != PermissionStatus.ALLOWED:
             grant = self.action_engine.request_approval(action.tool_name, action.arguments)

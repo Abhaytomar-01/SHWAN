@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from memory import tasks
+from memory.authorization import authorize_memory_write
 from assistant.intelligence.schemas import parse_plan, PlanValidationError
 from assistant.intelligence.engine import IntelligenceEngine
 from assistant import main as app
@@ -19,7 +20,12 @@ class TaskPlanningTests(unittest.TestCase):
                  patch.object(tasks, "encrypt_value", side_effect=lambda s: "stored:" + s), \
                  patch.object(tasks, "decrypt_value", side_effect=lambda s: s.removeprefix("stored:")):
                 self.assertIn("Added task", tasks.handle_command("Add a task to buy milk"))
-                tasks.add_task("Buy milk tomorrow")
+                due = (tasks.date.today() + tasks.timedelta(days=1)).isoformat()
+                grant = authorize_memory_write(
+                    "add_task", {"text": "Buy milk tomorrow", "due_date": due, "recurrence": None},
+                    approved=True, source="test_fixture",
+                )
+                tasks.add_task("Buy milk tomorrow", due, authorization=grant)
                 self.assertIn("Which task", tasks.handle_command("I finished milk"))
                 self.assertIn("Marked task 1", tasks.handle_command("I finished task 1"))
                 self.assertEqual(len(tasks.list_tasks("pending")), 1)

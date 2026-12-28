@@ -9,6 +9,7 @@ from typing import Any
 
 from assistant.voice import confirm as voice_confirm
 from tools.permissions import PermissionLevel
+from security.audit import record_security_event
 
 
 @dataclass(frozen=True)
@@ -93,8 +94,13 @@ class ApprovalManager:
                 question = (f"Should I write this in TextEdit: {text}?" if len(text) <= 150
                             else "Should I write the text shown on screen in TextEdit?")
             if not voice_confirm.ask(question):
+                record_security_event("approval_denied", operation=tool_name,
+                                      decision="denied", reason_code="voice_negative",
+                                      source="voice")
                 print("Action rejected.")
                 return None
+            record_security_event("approval_granted", operation=tool_name,
+                                  decision="approved", source="voice")
             return self._issue_grant(tool_name, request_hash, permission_level)
 
         print("\n========== ACTION APPROVAL ==========")
@@ -107,6 +113,9 @@ class ApprovalManager:
             response = input("Approve this action? (yes/no): ")
 
             if response.strip().lower() != "yes":
+                record_security_event("approval_denied", operation=tool_name,
+                                      decision="denied", reason_code="typed_negative",
+                                      source="typed")
                 print("Action rejected.")
                 return None
 
@@ -117,9 +126,14 @@ class ApprovalManager:
             )
 
             if response.strip() != "CONFIRM":
+                record_security_event("approval_denied", operation=tool_name,
+                                      decision="denied", reason_code="strong_confirmation_failed",
+                                      source="typed")
                 print("Strong confirmation rejected.")
                 return None
 
+        record_security_event("approval_granted", operation=tool_name,
+                              decision="approved", source="typed")
         return self._issue_grant(tool_name, request_hash, permission_level)
 
     def _issue_grant(self, tool_name, request_hash, permission_level):

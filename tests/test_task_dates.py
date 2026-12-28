@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from memory import tasks
+from memory.authorization import authorize_memory_write
 
 
 class TaskDateTests(unittest.TestCase):
@@ -31,9 +32,16 @@ class TaskDateTests(unittest.TestCase):
                 self.assertIsNone(tasks.list_tasks()[0]["due_date"])
                 self.assertIn("due", tasks.handle_command("Add a task to pay rent due today"))
                 self.assertIn("pay rent", tasks.handle_command("What's due today?"))
-                tasks.add_task("Past task", (date.today() - timedelta(days=1)).isoformat())
+                due = (date.today() - timedelta(days=1)).isoformat()
+                grant = authorize_memory_write(
+                    "add_task", {"text": "Past task", "due_date": due, "recurrence": None},
+                    approved=True, source="test_fixture",
+                )
+                tasks.add_task("Past task", due, authorization=grant)
                 self.assertIn("Past task", tasks.handle_command("What's overdue?"))
-                self.assertTrue(tasks.finish_task(2))
+                grant = authorize_memory_write("finish_task", {"task_id": 2},
+                                               approved=True, source="test_fixture")
+                self.assertTrue(tasks.finish_task(2, authorization=grant))
                 self.assertIn("Reopened task 2", tasks.handle_command("Reopen task 2"))
                 self.assertIsNone(tasks.list_tasks("pending")[1]["completed_at"])
 

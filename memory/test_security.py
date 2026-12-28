@@ -1,43 +1,46 @@
+"""Isolated field-encryption check; never opens SHWAN's live database."""
 
-from memory.database import (
-    connect_db,
-    create_tables,
-    save_memory,
-    get_memories
-)
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
 
-connection = connect_db()
-create_tables(connection)
-connection.close()
+from cryptography.fernet import Fernet
 
-save_memory(
-    "security_test",
-    "SHWAN encryption is working"
-)
+from memory import database
+from memory.service import save_memory
 
-memories = get_memories()
 
-assert any(
-    memory[2] == "SHWAN encryption is working"
-    for memory in memories
-)
+class MemoryEncryptionTests(unittest.TestCase):
+    def test_values_are_encrypted_at_rest(self):
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(database, "DATABASE_PATH", Path(folder) / "test.db"), \
+             patch.object(database, "_cipher", Fernet(Fernet.generate_key())):
+            connection = database._connect_db()
+            try:
+                database.create_tables(connection)
+            finally:
+                connection.close()
 
-connection = connect_db()
-cursor = connection.cursor()
+            save_memory("security_test", "synthetic encryption fixture",
+                        approved=True, authorization_source="isolated_test")
+            self.assertTrue(any(
+                row[2] == "synthetic encryption fixture"
+                for row in database.get_memories()
+            ))
+            connection = sqlite3.connect(database.DATABASE_PATH)
+            try:
+                rows = connection.execute(
+                    "SELECT category, content FROM memories"
+                ).fetchall()
+            finally:
+                connection.close()
+            self.assertEqual(len(rows), 1)
+            self.assertNotIn(b"synthetic encryption fixture",
+                             Path(database.DATABASE_PATH).read_bytes())
+            self.assertFalse(any("security_test" in str(value) for row in rows for value in row))
 
-cursor.execute("""
-    SELECT category, content
-    FROM memories
-    WHERE category LIKE '%security_test%'
-""")
 
-raw_records = cursor.fetchall()
-
-connection.close()
-
-print("Decryption test passed.")
-
-assert not raw_records, "Plaintext was found in the database!"
-
-print("Raw database test passed.")
-print("SHWAN memory encryption is working.")
+if __name__ == "__main__":
+    unittest.main()

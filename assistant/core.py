@@ -4,6 +4,7 @@ from tools.registry import ToolRegistry
 from tools.permissions import PermissionManager
 from tools.approval import ApprovalManager
 from tools.action_engine import ActionEngine
+from tools.policy import AutonomyPolicy
 from tools.builtin import register_builtin_tools
 from tools.mac import register_mac_tools
 from assistant.intent_router import IntentRouter
@@ -14,7 +15,8 @@ from assistant.intelligence import IntelligenceEngine, OllamaClient
 class SHWANCore:
     def __init__(self, ollama_client=None, chat_model=None):
         self.registry = ToolRegistry()
-        self.permission_manager = PermissionManager()
+        self.policy = AutonomyPolicy()
+        self.permission_manager = PermissionManager(self.policy)
         self.approval_manager = ApprovalManager()
         register_builtin_tools(self.registry)
         register_mac_tools(self.registry)

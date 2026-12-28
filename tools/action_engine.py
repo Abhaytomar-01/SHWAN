@@ -5,6 +5,7 @@ from typing import Any
 from tools.registry import ToolRegistry
 from tools.permissions import PermissionManager, PermissionStatus
 from tools.approval import ApprovalManager, ApprovalGrant
+from security.audit import record_security_event
 
 
 @dataclass
@@ -138,7 +139,7 @@ class ActionEngine:
             return None
 
         decision = self.permission_manager.evaluate(
-            tool.permission_level
+            tool.permission_level, tool.risk, operation=tool_name
         )
 
         if decision.status == PermissionStatus.ALLOWED:
@@ -152,15 +153,26 @@ class ActionEngine:
 
         try:
 
+            approval_level = (
+                self._approval_level(tool.permission_level, decision.status)
+            )
+
             return self.approval_manager.request_approval(
                 tool_name,
                 arguments,
-                tool.permission_level
+                approval_level
             )
 
         except (TypeError, ValueError):
 
             return None
+
+    @staticmethod
+    def _approval_level(permission_level, status):
+        if status == PermissionStatus.REQUIRES_STRONG_CONFIRMATION:
+            from tools.permissions import PermissionLevel
+            return PermissionLevel.SENSITIVE
+        return permission_level
 
     # =====================================
     # EXECUTE ACTION
@@ -176,8 +188,15 @@ class ActionEngine:
         # 1. Check tool registration.
 
         tool = self.registry.get(tool_name)
+        record_security_event("action_requested", operation=tool_name,
+                              source="action_engine",
+                              policy_mode=self.permission_manager.policy.mode.value)
 
         if tool is None:
+            record_security_event("authorization_denied", operation="unregistered_tool",
+                                  decision="denied", reason_code="tool_not_registered",
+                                  source="action_engine",
+                                  policy_mode=self.permission_manager.policy.mode.value)
             return ActionResult(
                 False,
                 "Tool is not registered."
@@ -191,12 +210,16 @@ class ActionEngine:
         )
 
         if not valid:
+            record_security_event("authorization_denied", operation=tool_name,
+                                  decision="denied", reason_code="invalid_arguments",
+                                  source="action_engine",
+                                  policy_mode=self.permission_manager.policy.mode.value)
             return ActionResult(False, message)
 
         # 3. Evaluate permissions.
 
         decision = self.permission_manager.evaluate(
-            tool.permission_level
+            tool.permission_level, tool.risk, operation=tool_name
         )
 
         # 4. Enforce approval requirements.
@@ -211,6 +234,10 @@ class ActionEngine:
         ):
 
             if approval_grant is None:
+                record_security_event("authorization_denied", operation=tool_name,
+                                      decision="denied", reason_code="approval_required",
+                                      source="action_engine",
+                                      policy_mode=self.permission_manager.policy.mode.value)
                 return ActionResult(
                     False,
                     decision.message
@@ -220,16 +247,24 @@ class ActionEngine:
                 approval_grant,
                 tool_name,
                 arguments,
-                tool.permission_level
+                self._approval_level(tool.permission_level, decision.status)
             )
 
             if not approved:
+                record_security_event("authorization_denied", operation=tool_name,
+                                      decision="denied", reason_code="invalid_or_expired_grant",
+                                      source="action_engine",
+                                      policy_mode=self.permission_manager.policy.mode.value)
                 return ActionResult(
                     False,
                     "Approval is invalid, expired, or already used."
                 )
 
         else:
+            record_security_event("authorization_denied", operation=tool_name,
+                                  decision="denied", reason_code="unknown_policy_decision",
+                                  source="action_engine",
+                                  policy_mode=self.permission_manager.policy.mode.value)
 
             return ActionResult(
                 False,
@@ -241,6 +276,9 @@ class ActionEngine:
         try:
 
             result = tool.handler(**arguments)
+            record_security_event("action_executed", operation=tool_name,
+                                  decision="success", source="action_engine",
+                                  policy_mode=self.permission_manager.policy.mode.value)
 
             return ActionResult(
                 True,
@@ -249,6 +287,10 @@ class ActionEngine:
             )
 
         except Exception:
+            record_security_event("action_failed", operation=tool_name,
+                                  decision="failed", reason_code="handler_exception",
+                                  source="action_engine",
+                                  policy_mode=self.permission_manager.policy.mode.value)
 
             return ActionResult(
                 False,

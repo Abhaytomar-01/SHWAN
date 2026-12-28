@@ -5,6 +5,7 @@ from pathlib import Path
 
 from tools.permissions import PermissionLevel
 from tools.registry import ToolDefinition
+from tools.policy import ActionRisk
 
 SEARCH_FOLDERS = ("Desktop", "Documents", "Downloads")
 
@@ -94,18 +95,19 @@ def set_reminder(title, minutes=0):
 
 def register_mac_tools(registry):
     text = {"type": "string"}
-    for name, description, handler, properties, required in (
+    for name, description, handler, properties, required, handler_risk in (
         ("open_app", "Open an application on this Mac by name.", open_app,
-         {"name": text}, ["name"]),
+         {"name": text}, ["name"], ActionRisk.MODERATE),
         ("write_note", "Create a new unsaved TextEdit document with the supplied text.",
-         write_note, {"text": text}, ["text"]),
+         write_note, {"text": text}, ["text"], ActionRisk.HIGH),
         ("search_files", "Find files by name in Desktop, Documents and Downloads.",
-         search_files, {"query": text}, ["query"]),
+         search_files, {"query": text}, ["query"], ActionRisk.HIGH),
         ("set_reminder", "Create a reminder. minutes is how long from now; 0 means no alert time.",
-         set_reminder, {"title": text, "minutes": {"type": "integer"}}, ["title"]),
+         set_reminder, {"title": text, "minutes": {"type": "integer"}}, ["title"], ActionRisk.HIGH),
     ):
         registry.register(ToolDefinition(
             name=name, description=description, handler=handler,
             parameters={"type": "object", "properties": properties, "required": required},
             permission_level=PermissionLevel.RESTRICTED,
+            risk=handler_risk,
         ))

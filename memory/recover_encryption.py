@@ -4,6 +4,7 @@ import keyring
 
 from pathlib import Path
 from cryptography.fernet import Fernet, InvalidToken
+from security.audit import record_security_event
 
 
 DATABASE_PATH = Path(__file__).resolve().parent / "memory.db"
@@ -102,6 +103,8 @@ def recover_database():
         raise FileNotFoundError(DATABASE_PATH)
 
     cipher = get_existing_cipher()
+    record_security_event("maintenance_started", operation="encryption_recovery",
+                          decision="started", source="explicit_local_command")
 
     # Create a verified backup before modifying anything.
     create_backup()
@@ -204,6 +207,9 @@ def recover_database():
 
         connection.commit()
 
+        record_security_event("maintenance_completed", operation="encryption_recovery",
+                              decision="success", source="explicit_local_command")
+
         print("\nRecovery completed successfully.")
         print(f"Records recovered: {len(recovered)}")
 
@@ -220,6 +226,9 @@ def recover_database():
 
     except Exception:
         connection.rollback()
+        record_security_event("maintenance_failed", operation="encryption_recovery",
+                              decision="failed", reason_code="recovery_exception",
+                              source="explicit_local_command")
         raise
 
     finally:

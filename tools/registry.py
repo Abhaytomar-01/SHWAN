@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from typing import Callable, Any
 
 from tools.permissions import PermissionLevel
+from tools.policy import ActionRisk
 
 
 # ==========================================
@@ -17,6 +18,7 @@ class ToolDefinition:
     parameters: dict
     handler: Callable[..., Any]
     permission_level: PermissionLevel
+    risk: ActionRisk | None = None
 
 
 # ==========================================
@@ -46,6 +48,9 @@ class ToolRegistry:
 
         if not isinstance(tool.permission_level, PermissionLevel):
             raise ValueError("Invalid tool permission level.")
+
+        if tool.risk is not None and not isinstance(tool.risk, ActionRisk):
+            raise ValueError("Invalid tool risk.")
 
         self._tools[tool.name] = tool
 

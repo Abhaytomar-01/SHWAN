@@ -7,6 +7,7 @@ from unittest.mock import patch
 from cryptography.fernet import Fernet
 
 from memory import database
+from memory.service import save_memory
 from memory.v2.capture import propose_facts, recall, replaced_by, should_propose
 
 
@@ -48,11 +49,12 @@ class CapturePathTests(unittest.TestCase):
             path = Path(folder) / "test.db"
             with patch.object(database, "DATABASE_PATH", path), \
                  patch.object(database, "_cipher", Fernet(Fernet.generate_key())):
-                connection = database.connect_db()
+                connection = database._connect_db()
                 database.create_tables(connection)
                 connection.close()
-                database.save_memory("personal", message, attribute=item["attribute"],
-                                     value=item["value"], status="current")
+                save_memory("personal", message, attribute=item["attribute"],
+                            value=item["value"], status="current", approved=True,
+                            authorization_source="test_fixture")
                 self.assertNotIn(b"C++", path.read_bytes())
                 found = recall("What am I learning?", database.get_structured_memories())
         self.assertEqual([r["value"] for r in found], ["C++"])

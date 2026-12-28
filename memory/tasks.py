@@ -3,7 +3,9 @@ from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 import re
 
-from memory.database import connect_db, encrypt_value, decrypt_value
+from memory.database import _connect_db as connect_db, encrypt_value, decrypt_value
+from memory.authorization import authorize_memory_write, consume_memory_write_grant
+from security.audit import record_security_event
 
 
 def _now():
@@ -33,7 +35,7 @@ def _ensure_table(connection):
         connection.execute("ALTER TABLE tasks ADD COLUMN next_task_id INTEGER")
 
 
-def add_task(text, due_date=None, recurrence=None):
+def add_task(text, due_date=None, recurrence=None, *, authorization=None):
     text = text.strip()
     if not text or len(text) > 1000:
         raise ValueError("Task text must contain 1 to 1000 characters.")
@@ -43,6 +45,12 @@ def add_task(text, due_date=None, recurrence=None):
         raise ValueError("Recurrence must be daily or weekly.")
     if recurrence and not due_date:
         due_date = date.today().isoformat()
+    request = dict(text=text, due_date=due_date, recurrence=recurrence)
+    if not consume_memory_write_grant(authorization, "add_task", request):
+        record_security_event("authorization_denied", operation="add_task",
+                              decision="denied", reason_code="missing_or_invalid_grant",
+                              source="task_store")
+        raise PermissionError("A valid one-use task authorization is required.")
     with closing(connect_db()) as connection, connection:
         _ensure_table(connection)
         now = _now()
@@ -68,7 +76,12 @@ def list_tasks(status=None):
                  updated_at=r[4], completed_at=r[5], due_date=r[6], recurrence=r[7]) for r in rows]
 
 
-def finish_task(task_id):
+def finish_task(task_id, *, authorization=None):
+    if not consume_memory_write_grant(authorization, "finish_task", {"task_id": task_id}):
+        record_security_event("authorization_denied", operation="finish_task",
+                              decision="denied", reason_code="missing_or_invalid_grant",
+                              source="task_store")
+        raise PermissionError("A valid one-use task authorization is required.")
     with closing(connect_db()) as connection, connection:
         _ensure_table(connection)
         now = _now()
@@ -98,7 +111,12 @@ def finish_task(task_id):
         return cursor.rowcount == 1
 
 
-def reopen_task(task_id):
+def reopen_task(task_id, *, authorization=None):
+    if not consume_memory_write_grant(authorization, "reopen_task", {"task_id": task_id}):
+        record_security_event("authorization_denied", operation="reopen_task",
+                              decision="denied", reason_code="missing_or_invalid_grant",
+                              source="task_store")
+        raise PermissionError("A valid one-use task authorization is required.")
     with closing(connect_db()) as connection, connection:
         _ensure_table(connection)
         cursor = connection.execute(
@@ -165,13 +183,25 @@ def handle_command(message):
         try:
             detail, recurrence = split_recurrence(detail)
             text, due = split_due_date(detail)
-            task_id = add_task(text, due, recurrence)
+            normalized_due = date.fromisoformat(due).isoformat() if due else None
+            normalized_recurrence = recurrence
+            if normalized_recurrence and not normalized_due:
+                normalized_due = date.today().isoformat()
+            grant = authorize_memory_write(
+                "add_task", dict(text=text, due_date=normalized_due,
+                                 recurrence=normalized_recurrence),
+                approved=True, source="explicit_task_request",
+            )
+            task_id = add_task(text, due, recurrence, authorization=grant)
         except ValueError:
             return "Please give the due date as today, tomorrow, or a valid YYYY-MM-DD."
         suffix = ", ".join(part for part in (f"due {due}" if due else "", recurrence or "") if part)
         return f"Added task {task_id}: {text}" + (f" ({suffix})." if suffix else ".")
     if action == "reopen":
-        return (f"Reopened task {detail}." if reopen_task(int(detail))
+        task_id = int(detail)
+        grant = authorize_memory_write("reopen_task", {"task_id": task_id},
+                                       approved=True, source="explicit_task_request")
+        return (f"Reopened task {detail}." if reopen_task(task_id, authorization=grant)
                 else "That task was not found among completed tasks.")
     pending = list_tasks("pending")
     if action == "upcoming":
@@ -211,5 +241,7 @@ def handle_command(message):
                 "Which task number do you mean? Say 'I finished task " +
                 "' followed by the number. Matches are " + ", ".join(str(t["id"]) for t in matches))
     task = matches[0]
-    return (f"Marked task {task['id']} as done." if finish_task(task["id"])
+    grant = authorize_memory_write("finish_task", {"task_id": task["id"]},
+                                   approved=True, source="explicit_task_request")
+    return (f"Marked task {task['id']} as done." if finish_task(task["id"], authorization=grant)
             else "That task is no longer pending.")

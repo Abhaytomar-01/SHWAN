@@ -4,7 +4,10 @@ import json
 import keyring
 
 from pathlib import Path
+from urllib.parse import quote
 from cryptography.fernet import Fernet, InvalidToken
+from memory.authorization import consume_memory_write_grant
+from security.audit import record_security_event
 
 
 # ==========================================
@@ -155,8 +158,22 @@ def is_valid_embedding(embedding_data):
 # ==========================================
 
 def connect_db():
+    """Return a read-only connection for consumers outside the memory store."""
+    path = quote(str(Path(DATABASE_PATH).resolve()))
+    return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
 
+
+def _connect_db():
+    """Internal writable connection; write APIs validate grants before using it."""
     return sqlite3.connect(DATABASE_PATH)
+
+
+def _require_write_authorization(authorization, operation, request):
+    if not consume_memory_write_grant(authorization, operation, request):
+        record_security_event("authorization_denied", operation=operation,
+                              decision="denied", reason_code="missing_or_invalid_grant",
+                              source="memory_database")
+        raise PermissionError("A valid one-use memory authorization is required.")
 
 
 # ==========================================
@@ -263,10 +280,17 @@ def save_memory(
     status=None,
     attribute=None,
     value=None,
-    source=None
+    source=None,
+    *,
+    authorization=None
 ):
 
-    connection = connect_db()
+    request = dict(category=category, content=content, embedding=embedding,
+                   memory_type=memory_type, subject=subject, status=status,
+                   attribute=attribute, value=value, source=source)
+    _require_write_authorization(authorization, "save_memory", request)
+
+    connection = _connect_db()
 
     try:
 
@@ -443,10 +467,17 @@ def update_memory_metadata(
     memory_id,
     memory_type,
     subject,
-    status
+    status,
+    *,
+    authorization=None
 ):
 
-    connection = connect_db()
+    _require_write_authorization(
+        authorization, "update_memory_metadata",
+        dict(memory_id=memory_id, memory_type=memory_type, subject=subject, status=status),
+    )
+
+    connection = _connect_db()
 
     try:
 
@@ -516,9 +547,14 @@ def get_memories_without_embeddings():
     ]
 
 
-def update_memory_embedding(memory_id, embedding):
+def update_memory_embedding(memory_id, embedding, *, authorization=None):
 
-    connection = connect_db()
+    _require_write_authorization(
+        authorization, "update_memory_embedding",
+        dict(memory_id=memory_id, embedding=embedding),
+    )
+
+    connection = _connect_db()
 
     try:
 
@@ -555,10 +591,19 @@ def update_memory_with_history(
     new_embedding,
     memory_type=None,
     subject=None,
-    status=None
+    status=None,
+    *,
+    authorization=None
 ):
 
-    connection = connect_db()
+    _require_write_authorization(
+        authorization, "update_memory_with_history",
+        dict(memory_id=memory_id, new_category=new_category,
+             new_content=new_content, new_embedding=new_embedding,
+             memory_type=memory_type, subject=subject, status=status),
+    )
+
+    connection = _connect_db()
 
     try:
 
@@ -739,10 +784,14 @@ def get_memory_history(memory_id):
 # MEMORY DELETION
 # ==========================================
 
-def purge_memory(memory_id):
+def purge_memory(memory_id, *, authorization=None):
     """Permanently remove a memory, its history and any archived copy."""
 
-    connection = connect_db()
+    _require_write_authorization(
+        authorization, "purge_memory", {"memory_id": memory_id},
+    )
+
+    connection = _connect_db()
 
     try:
         connection.execute("PRAGMA secure_delete = ON")
@@ -771,9 +820,13 @@ def purge_memory(memory_id):
         connection.close()
 
 
-def delete_memory(memory_id):
+def delete_memory(memory_id, *, authorization=None):
 
-    connection = connect_db()
+    _require_write_authorization(
+        authorization, "delete_memory", {"memory_id": memory_id},
+    )
+
+    connection = _connect_db()
 
     try:
 

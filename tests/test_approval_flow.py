@@ -23,7 +23,7 @@ class ApprovalFlowTests(unittest.TestCase):
             patcher = patch.object(target, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        connection = database.connect_db()
+        connection = database._connect_db()
         database.create_tables(connection)
         connection.close()
         app.rejected_proposals.clear()

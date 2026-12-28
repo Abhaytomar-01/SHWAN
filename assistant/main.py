@@ -8,20 +8,20 @@ import math
 import re
 
 from memory.database import (
-    connect_db,
+    _connect_db as connect_db,
     create_tables,
-    save_memory,
     get_memories,
     get_structured_memories,
-    update_memory_metadata,
-    delete_memory,
-    purge_memory,
     get_memories_without_embeddings,
-    update_memory_embedding,
-    update_memory_with_history,
     get_memory_history
 )
+from memory.service import (
+    save_memory, update_memory_metadata, delete_memory, purge_memory,
+    update_memory_embedding, update_memory_with_history,
+)
 from assistant.core import SHWANCore
+from tools.policy import AutonomyMode
+from tools.permissions import PermissionStatus
 from assistant.note_commands import note_command
 from assistant.model_router import (
     current_chat_model, managed_request, model_command, model_turn, routing_enabled, prepare_chat,
@@ -513,7 +513,9 @@ def populate_missing_memory_metadata():
             memory["id"],
             structured["type"],
             structured["subject"],
-            structured["status"]
+            structured["status"],
+            approved=True,
+            authorization_source="startup_metadata_maintenance",
         )
 
         if updated:
@@ -567,7 +569,9 @@ def initialize_memory():
 
             update_memory_embedding(
                 memory_id,
-                embedding
+                embedding,
+                approved=True,
+                authorization_source="startup_embedding_maintenance",
             )
 
             print(f"Memory {memory_id} processed.")
@@ -614,7 +618,9 @@ def rebuild_all_memory_embeddings():
 
         update_memory_embedding(
             memory_id,
-            embedding
+            embedding,
+            approved=True,
+            authorization_source="operator_embedding_rebuild",
         )
 
         print(f"Memory {memory_id} updated.")
@@ -1001,7 +1007,8 @@ def get_context_memories(question, limit=5):
 
 def set_status(record, status):
     update_memory_metadata(
-        record["id"], record["memory_type"], record["subject"], status
+        record["id"], record["memory_type"], record["subject"], status,
+        approved=True, authorization_source="confirmed_memory_control",
     )
 
 
@@ -1041,7 +1048,8 @@ def control_memories(message):
 
     if input("Permanently delete these, including history? Type yes: ").strip().lower() == "yes":
         for record in matches:
-            purge_memory(record["id"])
+            purge_memory(record["id"], approved=True,
+                         authorization_source="confirmed_forget_request")
         print("SHWAN: Deleted.")
     else:
         print("SHWAN: Nothing was deleted.")
@@ -1155,7 +1163,9 @@ def capture_memories(message):
                 status=status,
                 attribute=fact["attribute"],
                 value=fact["value"],
-                source="user_chat"
+                source="user_chat",
+                approved=True,
+                authorization_source="approved_memory_capture",
             )
             saved = True
             print("Saved.")
@@ -1410,7 +1420,9 @@ def handle_memory_update(
             new_embedding,
             memory_type,
             subject,
-            status
+            status,
+            approved=True,
+            authorization_source="confirmed_memory_update",
         )
 
         if updated:
@@ -1570,6 +1582,8 @@ remember: <information>  Save or update a memory
 /search <query>          Search memories semantically
 /history <id>            Display previous versions of a memory
 /delete <id>             Delete a memory
+/autonomy                Show autonomy mode
+/autonomy <mode>         Change mode after strong confirmation
 /model                   Show model routing
 /model use auto|fast|heavy|code  Select a route
 /model unload fast|heavy|code|all  Unload a model
@@ -1693,8 +1707,12 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
         tool_name, arguments = note
         if tool_name == "need_text":
             return remember_origin_exchange("What should I write in TextEdit?")
-        grant = core.action_engine.request_approval(tool_name, arguments)
-        if grant is None:
+        tool = core.registry.get(tool_name)
+        decision = core.permission_manager.evaluate(tool.permission_level, tool.risk,
+                                                   operation=tool_name)
+        grant = (None if decision.status == PermissionStatus.ALLOWED else
+                 core.action_engine.request_approval(tool_name, arguments))
+        if decision.status != PermissionStatus.ALLOWED and grant is None:
             return remember_origin_exchange("Okay, I won't do that.")
         result = core.action_engine.execute(tool_name, arguments, approval_grant=grant)
         reply = ("Created a new TextEdit document." if tool_name == "write_note"
@@ -1730,7 +1748,8 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
             save_memory(
                 "personal", user_input, embedding=None, memory_type="personal",
                 subject=kind, status="current", attribute=attribute, value=name,
-                source="user_chat",
+                source="user_chat", approved=True,
+                authorization_source="approved_relationship_capture",
             )
             return remember_origin_exchange(f"I'll remember your {kind}'s name is {name}.")
         except Exception as error:
@@ -1754,6 +1773,7 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
                 "general", f"I named you {origin}", embedding=None,
                 memory_type="personal", subject="SHWAN", status="current",
                 attribute=ORIGIN_ATTRIBUTE, value=origin, source="user_chat",
+                approved=True, authorization_source="approved_naming_capture",
             )
             return remember_origin_exchange("I'll remember that detail about my name.")
         except Exception as error:
@@ -1786,6 +1806,26 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
             return "I saved a development proposal for your review."
         except Exception as error:
             return f"Could not draft a proposal: {type(error).__name__}: {error}"
+
+    autonomy_match = re.fullmatch(r"/autonomy(?:\s+(restricted|controlled|maximum))?", user_input.strip(), re.I)
+    if autonomy_match:
+        requested = autonomy_match.group(1)
+        if requested is None:
+            return f"Autonomy mode: {core.policy.mode.value}."
+        mode = AutonomyMode(requested.casefold())
+        if mode is core.policy.mode:
+            return f"Autonomy mode is already {mode.value}."
+        try:
+            confirmation = input(
+                f"Changing autonomy to {mode.value} changes which actions run automatically. "
+                "Type CONFIRM to authorize this policy change: "
+            )
+        except (EOFError, KeyboardInterrupt):
+            return "Policy change cancelled."
+        if confirmation.strip() != "CONFIRM":
+            return "Policy change cancelled."
+        core.policy.set_mode(mode, approved=True, source="typed_strong_confirmation")
+        return f"Autonomy mode changed to {mode.value}."
 
     intent = core.recognize_intent(user_input)
 
@@ -2045,7 +2085,8 @@ def main(*, voice_only=False):
                             "SHWAN: Enter a positive memory ID."
                         )
 
-                    elif delete_memory(memory_id):
+                    elif delete_memory(memory_id, approved=True,
+                                       authorization_source="explicit_delete_command"):
 
                         print(
                             "SHWAN: Memory deleted."
@@ -2109,7 +2150,9 @@ def main(*, voice_only=False):
                             embedding,
                             memory_type,
                             subject,
-                            status
+                            status,
+                            approved=True,
+                            authorization_source="explicit_remember_command",
                         )
 
                         print(

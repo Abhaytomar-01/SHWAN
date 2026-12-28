@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from memory import tasks
+from memory.authorization import authorize_memory_write
 from memory.v2.capture import recall
 from memory.v2.statements import relationship_answer
 from assistant import model_router as router
@@ -21,12 +22,18 @@ class RoadmapTests(unittest.TestCase):
                  patch.object(tasks, "encrypt_value", side_effect=lambda x: x), \
                  patch.object(tasks, "decrypt_value", side_effect=lambda x: x):
                 tasks.handle_command("Add a task to read due today every week")
-                self.assertTrue(tasks.finish_task(1))
+                grant = authorize_memory_write("finish_task", {"task_id": 1},
+                                               approved=True, source="test_fixture")
+                self.assertTrue(tasks.finish_task(1, authorization=grant))
                 pending = tasks.list_tasks("pending")
                 self.assertEqual(len(pending), 1)
                 self.assertEqual(pending[0]["due_date"], (date.today() + timedelta(days=7)).isoformat())
-                self.assertTrue(tasks.reopen_task(1))
-                self.assertTrue(tasks.finish_task(1))
+                grant = authorize_memory_write("reopen_task", {"task_id": 1},
+                                               approved=True, source="test_fixture")
+                self.assertTrue(tasks.reopen_task(1, authorization=grant))
+                grant = authorize_memory_write("finish_task", {"task_id": 1},
+                                               approved=True, source="test_fixture")
+                self.assertTrue(tasks.finish_task(1, authorization=grant))
                 self.assertEqual(len(tasks.list_tasks("pending")), 1)
 
     def test_recall_paraphrases(self):
