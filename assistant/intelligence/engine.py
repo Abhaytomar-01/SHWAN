@@ -90,6 +90,9 @@ def _is_echo(reply: str, user_input: str) -> bool:
         return False
     r = " ".join(reply.casefold().split())
     u = " ".join(user_input.casefold().split())
+    # Do not flag trivial single-word greetings/acknowledgements (e.g. "Hi" -> "Hi").
+    if len(u.split()) == 1 and len(u) <= 4:
+        return False
     if r == u:
         return True
     # Echo if the reply contains the full user input as a substring.

@@ -8,13 +8,21 @@ through ActionEngine and the governance layer.
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+import threading
 from typing import Any, Callable
 from uuid import uuid4
 
 from security.audit import record_security_event
 from tools.action_engine import ActionResult, ExecutionStatus
 from tools.permissions import PermissionLevel, PermissionStatus
-from .schemas import FailureKind, OutcomeStatus, StructuredTask, Subtask
+from .schemas import (
+    FailureKind,
+    OutcomeStatus,
+    PlanValidationError,
+    StructuredTask,
+    Subtask,
+    _topological_sort,
+)
 from .verifier import ResultVerifier, VerificationResult, classify_failure
 
 
@@ -95,10 +103,12 @@ class TaskCoordinator:
         self.task_store = task_store
         self.max_replans = max(0, max_replans)
         self.max_workers = max(1, max_workers)
+        self._state_lock = threading.RLock()
 
     def _persist(self, task: StructuredTask) -> None:
         if self.task_store is not None:
-            self.task_store.save_task(task)
+            with self._state_lock:
+                self.task_store.save_task(task)
 
     def _can_run_in_parallel(self, subtask: Subtask) -> bool:
         if not subtask.idempotent:
@@ -145,7 +155,9 @@ class TaskCoordinator:
         )
         grant = None
         if decision.status != PermissionStatus.ALLOWED:
-            grant = self.action_engine.request_approval(subtask.tool_name, resolved_args)
+            grant = self.action_engine.request_approval(
+                subtask.tool_name, resolved_args, request_id=subtask.request_id
+            )
             if grant is None:
                 subtask.status = "failed"
                 subtask.failure_kind = FailureKind.AUTHORIZATION.value
@@ -190,11 +202,12 @@ class TaskCoordinator:
             subtask.verification_message = verification.message
 
             if result.success and verification.status == OutcomeStatus.SUCCESS:
-                subtask.status = "completed"
-                subtask.result_data = result.data
-                subtask.failure_kind = ""
-                subtask.failure_message = ""
-                artifacts[subtask.subtask_id] = result.data
+                with self._state_lock:
+                    subtask.status = "completed"
+                    subtask.result_data = result.data
+                    subtask.failure_kind = ""
+                    subtask.failure_message = ""
+                    artifacts[subtask.subtask_id] = result.data
                 self._persist(task)
                 return {
                     "subtask_id": subtask.subtask_id,
@@ -207,9 +220,10 @@ class TaskCoordinator:
                 }, False
 
             if result.success and verification.status == OutcomeStatus.PARTIAL:
-                subtask.status = "completed"
-                subtask.result_data = result.data
-                artifacts[subtask.subtask_id] = result.data
+                with self._state_lock:
+                    subtask.status = "completed"
+                    subtask.result_data = result.data
+                    artifacts[subtask.subtask_id] = result.data
                 self._persist(task)
                 return {
                     "subtask_id": subtask.subtask_id,
@@ -222,9 +236,10 @@ class TaskCoordinator:
                 }, False
 
             if result.success and verification.status == OutcomeStatus.UNKNOWN:
-                subtask.status = "unknown"
-                subtask.result_data = result.data
-                artifacts[subtask.subtask_id] = result.data
+                with self._state_lock:
+                    subtask.status = "unknown"
+                    subtask.result_data = result.data
+                    artifacts[subtask.subtask_id] = result.data
                 self._persist(task)
                 return {
                     "subtask_id": subtask.subtask_id,
@@ -292,7 +307,6 @@ class TaskCoordinator:
             while True:
                 ordered = task.topological_order()
                 by_id = {s.subtask_id: s for s in ordered}
-                pending = [s for s in ordered if s.status in ("pending", "unknown")]
 
                 # Do not blindly re-execute non-idempotent unknown subtasks from an interrupted run.
                 for sub in ordered:
@@ -306,13 +320,34 @@ class TaskCoordinator:
                         self._persist(task)
                         return ExecutionReport(task, OutcomeStatus.REQUIRES_USER_INPUT, records, artifacts, needs_user_message)
 
-                # Block dependents whose prerequisites failed or were blocked.
+                # Block dependents whose prerequisites failed or were blocked,
+                # unless the subtask explicitly handles a failed prerequisite.
                 progressed = False
                 ready: list[Subtask] = []
                 for sub in ordered:
                     if sub.status != "pending":
                         continue
                     dep_states = [by_id[d].status for d in sub.depends_on]
+                    handles_failure = bool(
+                        sub.condition and sub.condition.split(":", 1)[-1].strip().casefold() == "failed"
+                    )
+                    if handles_failure and all(
+                        st in ("completed", "skipped", "unknown", "failed", "blocked")
+                        for st in dep_states
+                    ):
+                        if _condition_met(sub.condition, by_id):
+                            ready.append(sub)
+                        else:
+                            sub.status = "skipped"
+                            self._persist(task)
+                            records.append({
+                                "subtask_id": sub.subtask_id,
+                                "tool": sub.tool_name,
+                                "status": "skipped",
+                                "message": f"Condition not met: {sub.condition}",
+                            })
+                            progressed = True
+                        continue
                     if any(st in ("failed", "blocked") for st in dep_states):
                         sub.status = "blocked"
                         sub.failure_kind = FailureKind.DEPENDENCY.value
@@ -350,9 +385,30 @@ class TaskCoordinator:
                 parallel_batch = [s for s in ready if self._can_run_in_parallel(s)]
                 if len(parallel_batch) >= 2:
                     with ThreadPoolExecutor(max_workers=min(self.max_workers, len(parallel_batch))) as pool:
-                        futures = [pool.submit(self._run_one, task, sub, artifacts) for sub in parallel_batch]
-                        for fut in futures:
-                            rec, stop = fut.result()
+                        future_map = {
+                            pool.submit(self._run_one, task, sub, artifacts): sub
+                            for sub in parallel_batch
+                        }
+                        for fut, sub in future_map.items():
+                            try:
+                                rec, stop = fut.result()
+                            except Exception as exc:
+                                kind = classify_failure(exc=exc)
+                                with self._state_lock:
+                                    sub.status = "failed"
+                                    sub.failure_kind = kind.value
+                                    sub.failure_message = f"Worker error: {type(exc).__name__}"
+                                self._persist(task)
+                                rec = {
+                                    "subtask_id": sub.subtask_id,
+                                    "tool": sub.tool_name,
+                                    "status": ExecutionStatus.FAILED.value,
+                                    "verification_status": OutcomeStatus.FAILED.value,
+                                    "failure_kind": kind.value,
+                                    "message": sub.failure_message,
+                                    "request_id": sub.request_id,
+                                }
+                                stop = False
                             records.append(rec)
                             if stop:
                                 auth_stopped = True
@@ -381,16 +437,26 @@ class TaskCoordinator:
                     except Exception:
                         updated = None
                     if updated is not None and updated.subtasks:
-                        completed_by_id = {
+                        preserved_by_id = {
                             s.subtask_id: s for s in task.subtasks
-                            if s.status in ("completed", "unknown")
+                            if s.status in ("completed", "unknown", "failed")
                         }
-                        merged = []
+                        merged: list[Subtask] = []
+                        seen_ids: set[str] = set()
+                        for s in task.subtasks:
+                            if s.subtask_id in preserved_by_id:
+                                merged.append(preserved_by_id[s.subtask_id])
+                                seen_ids.add(s.subtask_id)
                         for candidate in updated.subtasks:
-                            if candidate.subtask_id in completed_by_id:
-                                merged.append(completed_by_id[candidate.subtask_id])
-                            else:
-                                merged.append(candidate)
+                            if candidate.subtask_id in seen_ids:
+                                continue
+                            merged.append(candidate)
+                            seen_ids.add(candidate.subtask_id)
+                        try:
+                            _topological_sort(merged)
+                        except PlanValidationError:
+                            # Reject invalid/cyclic replans without corrupting task state.
+                            continue
                         task.subtasks = tuple(merged)
                         self._persist(task)
                         continue

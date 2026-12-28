@@ -53,7 +53,14 @@ class FakeClient:
 
 def _make_stack(tmp_root: Path, mode=AutonomyMode.CONTROLLED, *, encrypt=None, decrypt=None):
     audit_path = tmp_root / "security-events.jsonl"
-    store = TaskStore(tmp_root / "task-state.db", encrypt=encrypt, decrypt=decrypt)
+    if encrypt is None and decrypt is None:
+        store = TaskStore(
+            tmp_root / "task-state.db",
+            require_encryption=False,
+            allow_plaintext=True,
+        )
+    else:
+        store = TaskStore(tmp_root / "task-state.db", encrypt=encrypt, decrypt=decrypt)
     registry = ToolRegistry()
     policy = AutonomyPolicy(mode, path=tmp_root / "policy.json")
     permissions = PermissionManager(policy)
@@ -311,8 +318,77 @@ class ExecutionCoordinatorTests(unittest.TestCase):
 
         coord = TaskCoordinator(self.action_engine, self.permissions, self.verifier, self.store, max_replans=1)
         report = coord.execute_task(task, replan_fn=replan)
-        self.assertEqual(report.outcome, OutcomeStatus.SUCCESS)
+        self.assertEqual(report.outcome, OutcomeStatus.PARTIAL)
+        self.assertEqual(report.task.get_subtask("s1").status, "completed")
+        self.assertEqual(report.task.get_subtask("s2").status, "failed")
+        self.assertEqual(report.task.get_subtask("s2b").status, "completed")
         self.assertEqual(calls, ["s1", "fallback"])
+
+    def test_conditional_failure_branch_runs_and_cyclic_replan_rejected(self):
+        ran = []
+        self._register("fail_primary", lambda: (_ for _ in ()).throw(RuntimeError("primary down")))
+        self._register("recover_step", lambda: (ran.append("recovered"), {"ok": True})[1])
+        task = StructuredTask(
+            task_id="t_cond_fail", original_objective="Fallback", normalized_objective="Fallback",
+            request_kind="conditional",
+            subtasks=(
+                Subtask("s1", "Primary", "fail_primary", {}, ()),
+                Subtask("s2", "Recover", "recover_step", {}, ("s1",), condition="s1:failed"),
+            ),
+        )
+        coord = TaskCoordinator(self.action_engine, self.permissions, self.verifier, self.store)
+        report = coord.execute_task(task)
+        self.assertEqual(ran, ["recovered"])
+        self.assertEqual(report.task.get_subtask("s1").status, "failed")
+        self.assertEqual(report.task.get_subtask("s2").status, "completed")
+        self.assertEqual(report.outcome, OutcomeStatus.PARTIAL)
+
+        # Cyclic replan must be rejected without corrupting task state.
+        t_cyc = StructuredTask(
+            task_id="t_cyc_replan", original_objective="Replan", normalized_objective="Replan",
+            request_kind="multi_step",
+            subtasks=(Subtask("s1", "Fail", "fail_primary", {}, ()),),
+        )
+
+        def bad_replan(current_task, records):
+            return StructuredTask(
+                task_id=current_task.task_id, original_objective="x", normalized_objective="x",
+                request_kind="multi_step",
+                subtasks=(
+                    Subtask("a", "A", "recover_step", {}, ("b",)),
+                    Subtask("b", "B", "recover_step", {}, ("a",)),
+                ),
+            )
+
+        r_cyc = coord.execute_task(t_cyc, replan_fn=bad_replan)
+        self.assertEqual([s.subtask_id for s in r_cyc.task.subtasks], ["s1"])
+        self.assertEqual(r_cyc.outcome, OutcomeStatus.FAILED)
+
+    def test_parallel_worker_exception_handled_safely(self):
+        self._register("ok_read", lambda: {"ok": True})
+        self._register("bad_read", lambda: {"ok": True})
+        task = StructuredTask(
+            task_id="t_par_exc", original_objective="Par", normalized_objective="Par",
+            request_kind="multi_step",
+            subtasks=(
+                Subtask("s1", "OK", "ok_read", {}, (), idempotent=True),
+                Subtask("s2", "Boom", "bad_read", {}, (), idempotent=True),
+            ),
+        )
+        coord = TaskCoordinator(self.action_engine, self.permissions, self.verifier, self.store)
+        original_run = coord._run_one
+
+        def flaky_run(t, sub, artifacts):
+            if sub.subtask_id == "s2":
+                raise TimeoutError("worker timed out")
+            return original_run(t, sub, artifacts)
+
+        with patch.object(coord, "_run_one", side_effect=flaky_run):
+            report = coord.execute_task(task)
+        self.assertEqual(report.outcome, OutcomeStatus.PARTIAL)
+        self.assertEqual(report.task.get_subtask("s1").status, "completed")
+        self.assertEqual(report.task.get_subtask("s2").status, "failed")
+        self.assertEqual(report.task.get_subtask("s2").failure_kind, FailureKind.TIMEOUT.value)
 
     def test_authorization_denial_stops_and_never_replans(self):
         replan_called = []
@@ -412,6 +488,87 @@ class PersistenceAndRecoveryTests(unittest.TestCase):
                 resumed = engine.resume_task("persist1")
                 self.assertEqual(resumed.outcome, OutcomeStatus.REQUIRES_USER_INPUT.value)
                 self.assertEqual(calls, [])
+
+    def test_task_store_fail_closed_encryption_and_corruption_handling(self):
+        import sqlite3
+        import stat
+        cipher = Fernet(Fernet.generate_key())
+        other_cipher = Fernet(Fernet.generate_key())
+        secret = "SUPER-SECRET-TOKEN-999"
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            audit_path = root / "security-events.jsonl"
+            db_path = root / "task-state.db"
+
+            with patch.object(audit, "AUDIT_PATH", audit_path):
+                # Missing cipher fails closed by default.
+                with self.assertRaises(RuntimeError):
+                    TaskStore(db_path)
+
+                # Partial cipher rejected.
+                with self.assertRaises(ValueError):
+                    TaskStore(db_path, encrypt=lambda s: s.encode("utf-8"))
+
+                # Symlink DB path rejected.
+                link_path = root / "link.db"
+                link_path.symlink_to(db_path)
+                with self.assertRaises((OSError, RuntimeError)):
+                    TaskStore(
+                        link_path,
+                        encrypt=lambda s: cipher.encrypt(s.encode("utf-8")),
+                        decrypt=lambda b: cipher.decrypt(b).decode("utf-8"),
+                    )
+
+                # Real encrypted store sets 0o600 permissions.
+                store = TaskStore(
+                    db_path,
+                    encrypt=lambda s: cipher.encrypt(s.encode("utf-8")),
+                    decrypt=lambda b: cipher.decrypt(b).decode("utf-8"),
+                )
+                self.assertEqual(stat.S_IMODE(db_path.stat().st_mode), 0o600)
+
+                task = StructuredTask(
+                    task_id="enc1", original_objective=secret, normalized_objective=secret,
+                    request_kind="single_action",
+                    subtasks=(Subtask("s1", "Do", "op", {"secret": secret}, ()),),
+                )
+                store.save_task(task)
+                self.assertNotIn(secret.encode("utf-8"), db_path.read_bytes())
+
+                # Encryption failure blocks write and preserves existing encrypted record.
+                failing = TaskStore(
+                    db_path,
+                    encrypt=lambda s: (_ for _ in ()).throw(RuntimeError("keychain locked")),
+                    decrypt=lambda b: cipher.decrypt(b).decode("utf-8"),
+                )
+                with self.assertRaises(RuntimeError) as ctx:
+                    failing.save_task(task)
+                self.assertNotIn(secret, str(ctx.exception))
+                self.assertEqual(store.get_task("enc1").original_objective, secret)
+
+                # Wrong key / decryption failure raises sanitized error and audits.
+                wrong = TaskStore(
+                    db_path,
+                    encrypt=lambda s: other_cipher.encrypt(s.encode("utf-8")),
+                    decrypt=lambda b: other_cipher.decrypt(b).decode("utf-8"),
+                )
+                with self.assertRaises(RuntimeError) as ctx:
+                    wrong.get_task("enc1")
+                self.assertNotIn(secret, str(ctx.exception))
+
+                # Corrupted ciphertext fails closed (never returns empty/valid task).
+                with sqlite3.connect(db_path) as conn:
+                    conn.execute("UPDATE task_runs SET payload = ? WHERE task_id = ?", (b"corrupted", "enc1"))
+                    conn.commit()
+                with self.assertRaises(RuntimeError):
+                    store.get_task("enc1")
+
+                # No sensitive plaintext in audit logs.
+                audit_text = audit_path.read_text(encoding="utf-8")
+                self.assertNotIn(secret, audit_text)
+                self.assertIn("task_state_decrypt_failed", audit_text)
+                self.assertIn("task_state_encrypt_failed", audit_text)
 
 
 class ContextAndParityTests(unittest.TestCase):

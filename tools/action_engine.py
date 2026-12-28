@@ -128,6 +128,8 @@ class ActionEngine:
         self,
         tool_name: str,
         arguments: dict,
+        *,
+        request_id: str | None = None,
     ) -> "ApprovalGrant | None":
 
         tool = self.registry.get(tool_name)
@@ -136,7 +138,7 @@ class ActionEngine:
         valid, _ = self._validate_arguments(tool, arguments)
         if not valid:
             return None
-        request_id = uuid4().hex
+        request_id = request_id or uuid4().hex
         decision = self.permission_manager.evaluate(
             tool.permission_level, tool.risk, operation=tool_name,
             request_id=request_id,

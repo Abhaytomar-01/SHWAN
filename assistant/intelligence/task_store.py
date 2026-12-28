@@ -27,22 +27,52 @@ def _utc_now() -> str:
 
 
 class TaskStore:
+    """Persist structured Intelligence 2.0 task state locally.
+
+    Encryption is REQUIRED by default (fail-closed): callers must supply both
+    ``encrypt`` and ``decrypt`` callbacks (typically backed by SHWAN's Keychain
+    Fernet cipher). Plaintext persistence is possible only when a caller
+    explicitly sets ``require_encryption=False, allow_plaintext=True`` (for
+    example, in isolated non-sensitive unit tests).
+    """
+
     def __init__(
         self,
         path: str | Path | None = None,
         *,
         encrypt: Callable[[str], bytes] | None = None,
         decrypt: Callable[[bytes], str] | None = None,
+        require_encryption: bool = True,
+        allow_plaintext: bool = False,
     ):
         env_path = os.environ.get("SHWAN_TASK_STATE_PATH")
         self.path = Path(path or env_path or DEFAULT_TASK_STATE_PATH)
+        if (encrypt is None) != (decrypt is None):
+            raise ValueError("Both encrypt and decrypt callbacks must be provided together.")
+        if require_encryption and (encrypt is None or decrypt is None):
+            raise RuntimeError(
+                "TaskStore encryption is required, but no cipher callbacks were provided. "
+                "Initialize SHWAN's encryption key (python -m memory.setup_key) or explicitly "
+                "pass require_encryption=False, allow_plaintext=True for non-sensitive tests."
+            )
+        if not require_encryption and not allow_plaintext and (encrypt is None or decrypt is None):
+            raise RuntimeError(
+                "Plaintext TaskStore storage is disabled unless allow_plaintext=True is set explicitly."
+            )
         self._encrypt = encrypt
         self._decrypt = decrypt
+        self._require_encryption = bool(require_encryption)
+        self._allow_plaintext = bool(allow_plaintext)
         self._lock = threading.RLock()
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        parent = self.path.parent
+        if parent.is_symlink():
+            raise RuntimeError("TaskStore parent directory must not be a symlink.")
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if self.path == DEFAULT_TASK_STATE_PATH:
+            os.chmod(parent, 0o700)
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
         descriptor = os.open(self.path, flags, 0o600)
         try:
@@ -65,7 +95,7 @@ class TaskStore:
                     provenance TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
-                    encrypted INTEGER NOT NULL DEFAULT 0,
+                    encrypted INTEGER NOT NULL DEFAULT 1,
                     payload BLOB NOT NULL
                 )
                 """
@@ -81,17 +111,67 @@ class TaskStore:
     def _encode_payload(self, data: dict[str, Any]) -> tuple[bytes, int]:
         raw = json.dumps(data, ensure_ascii=False, sort_keys=True, default=str)
         if self._encrypt is not None:
-            return self._encrypt(raw), 1
+            try:
+                encoded = self._encrypt(raw)
+            except Exception:
+                record_security_event(
+                    "task_state_encrypt_failed",
+                    operation="task_state",
+                    decision="blocked",
+                    reason_code="cipher_error",
+                    source="task_store",
+                )
+                raise RuntimeError(
+                    "Failed to encrypt task state; write blocked to prevent plaintext persistence."
+                ) from None
+            if not isinstance(encoded, (bytes, bytearray)) or not encoded:
+                raise RuntimeError(
+                    "TaskStore encryptor returned invalid ciphertext; write blocked."
+                )
+            return bytes(encoded), 1
+        if not self._allow_plaintext or self._require_encryption:
+            raise RuntimeError(
+                "TaskStore encryption is required; refusing to write plaintext task state."
+            )
         return raw.encode("utf-8"), 0
 
     def _decode_payload(self, blob: bytes, encrypted: int) -> dict[str, Any]:
         if encrypted:
             if self._decrypt is None:
-                raise RuntimeError("Encrypted task state cannot be read without a decryptor.")
-            raw = self._decrypt(bytes(blob))
+                raise RuntimeError(
+                    "Encrypted task state cannot be read without a decryptor."
+                )
+            try:
+                raw = self._decrypt(bytes(blob))
+            except Exception:
+                record_security_event(
+                    "task_state_decrypt_failed",
+                    operation="task_state",
+                    decision="blocked",
+                    reason_code="cipher_decrypt_failed",
+                    source="task_store",
+                )
+                raise RuntimeError(
+                    "Failed to decrypt task state record; ciphertext may be corrupted "
+                    "or the encryption key does not match."
+                ) from None
         else:
-            raw = bytes(blob).decode("utf-8")
-        return json.loads(raw)
+            if self._require_encryption and not self._allow_plaintext:
+                raise RuntimeError(
+                    "Unencrypted task state record encountered while encryption is required."
+                )
+            try:
+                raw = bytes(blob).decode("utf-8")
+            except UnicodeDecodeError:
+                raise RuntimeError("Task state record is corrupted and cannot be decoded.") from None
+
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            raise RuntimeError("Task state record is corrupted and cannot be parsed.") from None
+        if not isinstance(parsed, dict) or not parsed.get("task_id"):
+            raise RuntimeError("Task state record is malformed.")
+        return parsed
 
     def save_task(self, task: StructuredTask) -> None:
         task.updated_at = _utc_now()

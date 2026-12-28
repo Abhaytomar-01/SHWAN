@@ -2136,7 +2136,7 @@ def main(*, voice_only=False):
     except Exception as error:
 
         print(
-            f"SHWAN Core initialization failed: "
+            f"SHWAN Core initialization failed (encryption and task store are fail-closed): "
             f"{type(error).__name__}: {error}"
         )
 
