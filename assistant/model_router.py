@@ -58,6 +58,147 @@ def model_roles():
     return {role: model.strip() for role, model in roles.items() if model.strip()}
 
 
+def available_ram_gb():
+    """Return approximate free/available RAM in GiB on macOS/POSIX, or None."""
+    import subprocess
+    try:
+        out = subprocess.check_output(["vm_stat"], text=True, timeout=2)
+        page_size = 4096
+        size_match = re.search(r"page size of (\d+) bytes", out)
+        if size_match:
+            page_size = int(size_match.group(1))
+        pages = 0
+        for label in ("Pages free", "Pages inactive", "Pages speculative"):
+            m = re.search(rf"{label}:\s+(\d+)\.", out)
+            if m:
+                pages += int(m.group(1))
+        if pages > 0:
+            return round((pages * page_size) / (1024 ** 3), 2)
+    except Exception:
+        pass
+    try:
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        avail_pages = os.sysconf("SC_AVPHYS_PAGES")
+        return round((page_size * avail_pages) / (1024 ** 3), 2)
+    except (ValueError, OSError, AttributeError):
+        return None
+
+
+def external_provider_allowed(provider, *, includes_private_context=False):
+    """External providers are strictly disabled unless explicitly configured.
+
+    Private context is never sent externally without separate explicit consent.
+    """
+    if os.environ.get("SHWAN_ALLOW_EXTERNAL_MODELS", "off").casefold() not in ("on", "1", "true"):
+        return False
+    allowed = {
+        item.strip().casefold()
+        for item in os.environ.get("SHWAN_EXTERNAL_PROVIDERS", "").split(",")
+        if item.strip()
+    }
+    if not provider or provider.strip().casefold() not in allowed:
+        return False
+    if includes_private_context:
+        return os.environ.get("SHWAN_ALLOW_EXTERNAL_PRIVATE_CONTEXT", "off").casefold() in (
+            "on", "1", "true"
+        )
+    return True
+
+
+def cloud_voice_allowed():
+    """No cloud voice fallback is permitted."""
+    return False
+
+
+def select_model(
+    text,
+    *,
+    context_chars=0,
+    complexity=None,
+    available_models=None,
+    min_heavy_ram_gb=None,
+    free_ram_gb=None,
+):
+    """Resource-aware local model selection returning routing metadata dict."""
+    from security.audit import record_security_event
+
+    roles = model_roles()
+    threshold = float(
+        min_heavy_ram_gb
+        if min_heavy_ram_gb is not None
+        else os.environ.get("SHWAN_MIN_HEAVY_RAM_GB", "4.0")
+    )
+    free_ram = available_ram_gb() if free_ram_gb is None else free_ram_gb
+
+    if _override is not None and _override in roles:
+        preferred = _override
+        reason = "manual_override"
+    elif complexity in ("code",):
+        preferred = "code" if "code" in roles else "heavy"
+        reason = "complexity_code"
+    elif complexity in ("complex", "reasoning"):
+        preferred = "reasoning" if "reasoning" in roles else "heavy"
+        reason = "complexity_reasoning"
+    elif complexity == "simple":
+        preferred = "fast"
+        reason = "complexity_simple"
+    else:
+        preferred = choose_role(text)
+        reason = "heuristic"
+
+    # Respect context length: large contexts favour heavy when RAM allows.
+    if _override is None and preferred == "fast" and context_chars >= 12000 and "heavy" in roles:
+        preferred = "heavy"
+        reason = "large_context"
+
+    # Resource guard: downgrade heavy/reasoning/code if RAM is constrained.
+    downgraded = False
+    if (
+        _override is None
+        and preferred in ("heavy", "reasoning", "code")
+        and free_ram is not None
+        and free_ram < threshold
+        and "fast" in roles
+    ):
+        preferred = "fast"
+        reason = "low_ram_fallback"
+        downgraded = True
+
+    # Graceful fallback when configured model is not pulled/available locally.
+    fallback_order = [preferred] + [r for r in ("heavy", "fast", "reasoning", "code") if r != preferred]
+    chosen_role = preferred
+    chosen_model = roles.get(preferred) or next(iter(roles.values()))
+    if available_models is not None:
+        avail_canon = {_canonical(m) for m in available_models}
+        found = None
+        for r in fallback_order:
+            candidate = roles.get(r)
+            if candidate and _canonical(candidate) in avail_canon:
+                found = (r, candidate)
+                break
+        if found is None:
+            raise RuntimeError("No configured local Ollama model is available.")
+        if found[0] != preferred:
+            reason = "model_unavailable_fallback"
+        chosen_role, chosen_model = found
+
+    record_security_event(
+        "model_route_selected",
+        operation="model_routing",
+        decision=chosen_role,
+        reason_code=reason,
+        source="local_router",
+    )
+    return {
+        "role": chosen_role,
+        "model": chosen_model,
+        "local": True,
+        "reason": reason,
+        "available_ram_gb": free_ram,
+        "downgraded_for_ram": downgraded,
+    }
+
+
 def choose_role(text):
     """A cheap heuristic; it does not load a model just to classify a turn."""
     q = text.casefold()

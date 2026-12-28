@@ -65,31 +65,34 @@ def request_user_approval(operation, request, prompt, *, spoken_prompt=None, res
     request_id = request_id or uuid4().hex
     if not isinstance(request_id, str) or not request_id:
         raise ValueError("Invalid request identity.")
+    from assistant.voice import confirm as voice_confirm
+    use_voice = not strong and voice_confirm.ask is not None
+    effective_source = "voice" if (use_voice and source == "typed") else source
     record_security_event("authorization_requested", operation=operation,
-                          request_id=request_id, decision="pending", source=source,
-                          policy_version=policy_version)
+                          request_id=request_id, decision="pending",
+                          source=effective_source, policy_version=policy_version)
     try:
-        if not strong:
-            from assistant.voice import confirm as voice_confirm
-            if voice_confirm.ask is not None:
-                approved = voice_confirm.ask(spoken_prompt or prompt)
-            else:
-                approved = input(f"{prompt} [y/N] ").strip().casefold() in ("y", "yes")
+        if use_voice:
+            approved = bool(voice_confirm.ask(spoken_prompt or prompt))
+        elif not strong:
+            approved = input(f"{prompt} [y/N] ").strip().casefold() in ("y", "yes")
         else:
             print(prompt)
             approved = input("Type CONFIRM to authorize: ").strip() == "CONFIRM"
-    except (EOFError, KeyboardInterrupt):
+    except (Exception, KeyboardInterrupt):
         approved = False
     if not approved:
         record_security_event("authorization_denied", operation=operation,
                               request_id=request_id, decision="denied",
-                              reason_code="not_approved_or_interrupted", source=source,
-                              policy_version=policy_version)
+                              reason_code="not_approved_or_interrupted",
+                              source=effective_source, policy_version=policy_version)
         return None
-    grant = _issue(operation, resource_id, request, request_id, source, policy_version)
+    grant = _issue(operation, resource_id, request, request_id,
+                   effective_source, policy_version)
     record_security_event("authorization_granted", operation=operation,
-                          request_id=request_id, decision="approved", source=source,
-                          policy_version=policy_version, grant_id=grant.grant_id)
+                          request_id=request_id, decision="approved",
+                          source=effective_source, policy_version=policy_version,
+                          grant_id=grant.grant_id)
     return grant
 
 

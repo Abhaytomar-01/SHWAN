@@ -10,6 +10,11 @@ import assistant.main as app
 
 
 class StatementTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.object(app, "authorize_user_write", return_value=object())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_no_name_from_negation(self):
         text = "I didn't name you. Listen. Listen."
         client = Mock()
@@ -38,12 +43,6 @@ class StatementTests(unittest.TestCase):
     def test_no_invented_origin(self):
         with patch.object(app, "current_records", return_value=[]):
             self.assertIn("don't know", app._handle_message(None, [], "Why are you named SHWAN?"))
-
-
-def setUpModule():
-    patcher = patch.object(app, "authorize_user_write", return_value=object())
-    patcher.start()
-    unittest.addModuleCleanup(patcher.stop)
 
 
 if __name__ == "__main__":

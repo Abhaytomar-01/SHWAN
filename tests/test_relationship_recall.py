@@ -6,6 +6,11 @@ from memory.v2.statements import ORIGIN_ATTRIBUTE, relationship_answer
 
 
 class RelationshipRecallTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.object(app, "authorize_user_write", return_value=object())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_existing_naming_story_answers_relationship(self):
         records = [{"attribute": ORIGIN_ATTRIBUTE,
                     "value": "because it was my girlfriend's name Swarnim"}]
@@ -27,12 +32,6 @@ class RelationshipRecallTests(unittest.TestCase):
             app._handle_message(None, messages, "My girlfriend's name is Swarnim.")
             self.assertIn("Swarnim", app._handle_message(None, messages, "What's my girlfriend's name?"))
         self.assertEqual(len(records), 1)
-
-
-def setUpModule():
-    patcher = patch.object(app, "authorize_user_write", return_value=object())
-    patcher.start()
-    unittest.addModuleCleanup(patcher.stop)
 
 
 if __name__ == "__main__":

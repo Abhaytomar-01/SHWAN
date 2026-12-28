@@ -2,15 +2,15 @@
 
 Voice confirmation rules
 ------------------------
-* RESTRICTED / MODERATE risk tools: a simple voiced yes/no is sufficient.
-  Covered tools: open_app, write_textedit_document, write_note (legacy alias).
+* RESTRICTED / MODERATE risk tools listed in _VOICE_SIMPLE_TOOLS (currently
+  open_app): a simple voiced yes/no is sufficient while a voice session is
+  active.
 
-* SENSITIVE / HIGH risk tools (create_apple_note, write_note when risk is HIGH,
-  set_reminder, search_files, delete_memory, policy_change …):
-  - In voice mode: the user must speak an explicit, action-bound confirmation
-    phrase, not a generic "yes".
-  - If secure voice confirmation cannot complete reliably the system falls
-    back to the typed CONFIRM flow — it never silently accepts.
+* SENSITIVE / HIGH risk tools (including actions escalated to SENSITIVE by
+  ActionEngine, e.g. write_textedit_document, write_note, create_apple_note,
+  set_reminder, search_files, delete_memory, policy_change ...):
+  - Always require strict typed CONFIRM, even during a voice session,
+    matching security/authorization.py.
 
 The LLM cannot manufacture or grant approval.  The authorization layer is
 independent of the planner and response generator.
@@ -18,7 +18,6 @@ independent of the planner and response generator.
 
 import hashlib
 import json
-import re
 import secrets
 import time
 import threading
@@ -45,68 +44,9 @@ class ApprovalGrant:
     policy_version: str
 
 
-# ---------------------------------------------------------------------------
-# Action-bound confirmation phrases for sensitive voice confirmation
-# ---------------------------------------------------------------------------
-
-def _sensitive_phrase(tool_name: str, arguments: dict) -> str:
-    """Return a unique spoken confirmation phrase for a HIGH-risk action.
-
-    The phrase encodes the action and key arguments so that confirming one
-    action cannot accidentally authorise a different one.
-    """
-    if tool_name == "create_apple_note":
-        title = str(arguments.get("title", ""))[:40]
-        return f"confirm create note {title}".strip()
-
-    if tool_name in ("write_note", "write_textedit_document"):
-        snippet = str(arguments.get("text", ""))[:30].strip()
-        return f"confirm write {snippet}".strip() if snippet else "confirm write document"
-
-    if tool_name == "set_reminder":
-        title = str(arguments.get("title", ""))[:40]
-        return f"confirm reminder {title}".strip()
-
-    if tool_name == "search_files":
-        query = str(arguments.get("query", ""))[:40]
-        return f"confirm search {query}".strip()
-
-    if tool_name == "delete_memory":
-        mid = str(arguments.get("memory_id", ""))
-        return f"confirm delete memory {mid}".strip()
-
-    # Generic fallback phrase for any other sensitive action.
-    return f"confirm {tool_name}"
-
-
-def _voice_sensitive_match(heard: str, expected_phrase: str) -> bool:
-    """Return True only when the spoken phrase clearly matches.
-
-    Accepts minor transcription noise (up to 2 word insertions/deletions at
-    the boundary) but requires the core content to be present.  A generic
-    "yes" or "okay" never matches.
-    """
-    if not heard or not expected_phrase:
-        return False
-    h = " ".join(heard.casefold().split())
-    e = " ".join(expected_phrase.casefold().split())
-    # Exact match after normalisation.
-    if h == e:
-        return True
-    # Allow leading/trailing noise words while keeping the core phrase.
-    core_words = e.split()
-    heard_words = h.split()
-    # Reject if the core phrase is completely absent.
-    core_str = " ".join(core_words)
-    if core_str not in h:
-        return False
-    # Accept if no more than 4 extra words surround the core.
-    extra = len(heard_words) - len(core_words)
-    return 0 <= extra <= 4
-
-
-# Tools that may use a simple voiced yes/no.
-_VOICE_SIMPLE_TOOLS = frozenset({"open_app", "write_note", "write_textedit_document"})
+# Tools that may use a simple voiced yes/no when permission_level is RESTRICTED.
+# HIGH-risk tools always escalate to SENSITIVE and require typed CONFIRM.
+_VOICE_SIMPLE_TOOLS = frozenset({"open_app"})
 
 
 class ApprovalManager:
@@ -173,10 +113,15 @@ class ApprovalManager:
             raise ValueError("SAFE actions do not require approval.")
 
         request_id = request_id or uuid4().hex
+        use_voice = (
+            voice_confirm.ask is not None
+            and permission_level == PermissionLevel.RESTRICTED
+            and tool_name in _VOICE_SIMPLE_TOOLS
+        )
         record_security_event(
             "approval_requested", operation=tool_name,
             request_id=request_id, decision="pending",
-            source="voice" if voice_confirm.ask else "typed",
+            source="voice" if use_voice else "typed",
             policy_mode=policy_mode, policy_version=policy_version,
         )
 
@@ -189,9 +134,9 @@ class ApprovalManager:
             raise ValueError("Action arguments cannot be safely serialized.")
 
         # ------------------------------------------------------------------
-        # Voice path
+        # Voice path (RESTRICTED + explicitly eligible tools only)
         # ------------------------------------------------------------------
-        if voice_confirm.ask is not None:
+        if use_voice:
             accepted = self._ask_voice(
                 tool_name, arguments, permission_level, request_id,
                 policy_mode, policy_version,
@@ -211,7 +156,7 @@ class ApprovalManager:
             return grant
 
         # ------------------------------------------------------------------
-        # Typed path
+        # Typed path (always used for SENSITIVE / strong confirmations)
         # ------------------------------------------------------------------
         print("\n========== ACTION APPROVAL ==========")
         print(f"Tool: {tool_name}")
@@ -220,7 +165,9 @@ class ApprovalManager:
         print("=====================================")
 
         try:
-            accepted = self._ask_typed(tool_name, arguments, permission_level)
+            accepted = self._ask_typed(
+                tool_name, arguments, permission_level, request_id=request_id
+            )
         except (EOFError, KeyboardInterrupt):
             record_security_event(
                 "approval_denied", operation=tool_name,
@@ -230,12 +177,6 @@ class ApprovalManager:
             return None
 
         if not accepted:
-            record_security_event(
-                "approval_denied", operation=tool_name,
-                request_id=request_id, decision="denied",
-                reason_code="typed_negative", source="typed",
-            )
-            print("Action rejected.")
             return None
 
         grant = self._issue_grant(
@@ -263,171 +204,28 @@ class ApprovalManager:
         policy_mode: str,
         policy_version: str,
     ) -> bool:
-        """Route to simple voiced yes/no or action-bound phrase confirmation."""
+        """Ask a simple voiced yes/no question for eligible RESTRICTED tools."""
 
-        is_sensitive = (permission_level == PermissionLevel.SENSITIVE)
+        if permission_level != PermissionLevel.RESTRICTED or tool_name not in _VOICE_SIMPLE_TOOLS:
+            return False
 
-        if not is_sensitive and tool_name in _VOICE_SIMPLE_TOOLS:
-            # Simple yes/no question for moderate-risk tools.
-            question = self._simple_voice_question(tool_name, arguments)
-            try:
-                accepted = voice_confirm.ask(question)
-            except (Exception, KeyboardInterrupt):
-                accepted = False
-            if not accepted:
-                record_security_event(
-                    "approval_denied", operation=tool_name,
-                    request_id=request_id, decision="denied",
-                    reason_code="voice_negative", source="voice",
-                )
-            return bool(accepted)
-
-        # Sensitive action — require an explicit action-bound phrase.
-        # If the voice stack cannot deliver a reliable result, fail closed
-        # and fall back to typed CONFIRM.
-        phrase = _sensitive_phrase(tool_name, arguments)
-        return self._ask_voice_sensitive(
-            tool_name, arguments, phrase,
-            request_id, policy_mode, policy_version,
-        )
+        question = self._simple_voice_question(tool_name, arguments)
+        try:
+            accepted = voice_confirm.ask(question)
+        except (Exception, KeyboardInterrupt):
+            accepted = False
+        if not accepted:
+            record_security_event(
+                "approval_denied", operation=tool_name,
+                request_id=request_id, decision="denied",
+                reason_code="voice_negative", source="voice",
+            )
+        return bool(accepted)
 
     def _simple_voice_question(self, tool_name: str, arguments: dict) -> str:
         if tool_name == "open_app":
             return f"Should I open {arguments.get('name', 'that application')}?"
-        if tool_name in ("write_note", "write_textedit_document"):
-            text = str(arguments.get("text", ""))
-            print(f"\nText to write:\n{text}")
-            if len(text) <= 150:
-                return f"Should I write this in TextEdit: {text}?"
-            return "Should I write the text shown on screen in TextEdit?"
         return f"Should I run {tool_name}?"
-
-    def _ask_voice_sensitive(
-        self,
-        tool_name: str,
-        arguments: dict,
-        phrase: str,
-        request_id: str,
-        policy_mode: str,
-        policy_version: str,
-    ) -> bool:
-        """Ask for the action-bound confirmation phrase by voice.
-
-        Falls back to typed CONFIRM if the voice stack cannot collect input
-        reliably (ImportError, OSError, timeout, empty transcript).
-        """
-        from assistant.voice import handsfree
-
-        # Describe what will happen before asking.
-        description = self._action_description(tool_name, arguments)
-        instruction = (
-            f"{description}. "
-            f"To confirm, say: \"{phrase}\". "
-            f"Say anything else to cancel."
-        )
-        print(f"\nSHWAN: {instruction}")
-
-        try:
-            from assistant.voice.tts import Speaker
-            speaker = Speaker()
-            speaker.speak(instruction, language="en")
-        except Exception:
-            pass  # TTS failure is non-fatal; the text prompt is still shown.
-
-        try:
-            pcm = handsfree.record_utterance(wait_seconds=12, silence_seconds=1.5)
-            heard = ""
-            if pcm:
-                from assistant.voice import stt
-                lang = "en"
-                try:
-                    from assistant.voice_language import default_language
-                    lang = default_language()
-                except Exception:
-                    pass
-                heard = stt.transcribe_pcm(pcm, lang).strip()
-        except Exception as exc:
-            print(f"[Voice sensitive confirmation failed: {type(exc).__name__}; "
-                  f"falling back to typed confirmation]")
-            return self._typed_sensitive_fallback(tool_name, request_id)
-
-        print(f"You said: {heard or '(nothing)'}")
-
-        if not heard:
-            record_security_event(
-                "approval_denied", operation=tool_name,
-                request_id=request_id, decision="denied",
-                reason_code="voice_sensitive_empty", source="voice",
-            )
-            print("No response heard. Action cancelled.")
-            return False
-
-        # Explicit cancellation phrases.
-        cancel_words = re.compile(
-            r"\b(no|cancel|stop|don'?t|abort|never|nahi|nah)\b", re.I
-        )
-        if cancel_words.search(heard):
-            record_security_event(
-                "approval_denied", operation=tool_name,
-                request_id=request_id, decision="denied",
-                reason_code="voice_sensitive_cancelled", source="voice",
-            )
-            print("Cancelled.")
-            return False
-
-        if _voice_sensitive_match(heard, phrase):
-            return True
-
-        # Did not match the required phrase.
-        record_security_event(
-            "approval_denied", operation=tool_name,
-            request_id=request_id, decision="denied",
-            reason_code="voice_sensitive_phrase_mismatch", source="voice",
-        )
-        print(
-            f"The confirmation phrase was not recognised. "
-            f"Expected: \"{phrase}\". Action cancelled."
-        )
-        return False
-
-    def _typed_sensitive_fallback(self, tool_name: str, request_id: str) -> bool:
-        """Typed CONFIRM as the secure fallback when voice is unreliable."""
-        print("\nWARNING: This is a sensitive action. Voice confirmation failed.")
-        try:
-            response = input("Type CONFIRM to authorize this action: ")
-        except (EOFError, KeyboardInterrupt):
-            record_security_event(
-                "approval_denied", operation=tool_name,
-                request_id=request_id, decision="denied",
-                reason_code="strong_confirmation_interrupted", source="typed_fallback",
-            )
-            return False
-        if response.strip() == "CONFIRM":
-            return True
-        record_security_event(
-            "approval_denied", operation=tool_name,
-            request_id=request_id, decision="denied",
-            reason_code="strong_confirmation_failed", source="typed_fallback",
-        )
-        print("Strong confirmation rejected.")
-        return False
-
-    @staticmethod
-    def _action_description(tool_name: str, arguments: dict) -> str:
-        if tool_name == "create_apple_note":
-            title = arguments.get("title", "")
-            body = arguments.get("body", "")[:60]
-            return f"I will create a note in Apple Notes titled \"{title}\" with content: {body}"
-        if tool_name in ("write_note", "write_textedit_document"):
-            text = str(arguments.get("text", ""))[:60]
-            return f"I will create a TextEdit document with: {text}"
-        if tool_name == "set_reminder":
-            return f"I will create a reminder: {arguments.get('title', '')}"
-        if tool_name == "search_files":
-            return f"I will search your files for: {arguments.get('query', '')}"
-        if tool_name == "delete_memory":
-            return f"I will permanently delete memory {arguments.get('memory_id', '')}"
-        return f"I will run {tool_name}"
 
     # ------------------------------------------------------------------
     # Typed confirmation helpers
@@ -438,10 +236,20 @@ class ApprovalManager:
         tool_name: str,
         arguments: dict,
         permission_level: PermissionLevel,
+        *,
+        request_id: str | None = None,
     ) -> bool:
         if permission_level == PermissionLevel.RESTRICTED:
             response = input("Approve this action? (yes/no): ")
-            return response.strip().lower() == "yes"
+            if response.strip().lower() != "yes":
+                record_security_event(
+                    "approval_denied", operation=tool_name,
+                    request_id=request_id, decision="denied",
+                    reason_code="typed_negative", source="typed",
+                )
+                print("Action rejected.")
+                return False
+            return True
 
         if permission_level == PermissionLevel.SENSITIVE:
             print("\nWARNING: This is a sensitive action.")
@@ -449,7 +257,7 @@ class ApprovalManager:
             if response.strip() != "CONFIRM":
                 record_security_event(
                     "approval_denied", operation=tool_name,
-                    request_id="n/a", decision="denied",
+                    request_id=request_id, decision="denied",
                     reason_code="strong_confirmation_failed", source="typed",
                 )
                 print("Strong confirmation rejected.")

@@ -3,9 +3,13 @@ from unittest.mock import patch
 
 import assistant.main as app
 from assistant.voice import confirm
+from memory import service as memory_service
 
 
 class SpokenApprovalTests(unittest.TestCase):
+    def test_authorize_user_write_is_real_service_function(self):
+        self.assertIs(app.authorize_user_write, memory_service.authorize_user_write)
+
     def test_only_a_clear_yes_counts(self):
         for text in ("Yes.", "yeah, save it", "Haan", "हाँ"):
             self.assertTrue(confirm.is_yes(text), text)

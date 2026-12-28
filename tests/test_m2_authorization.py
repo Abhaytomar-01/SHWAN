@@ -222,21 +222,26 @@ class CancellationTests(unittest.TestCase):
             reply = _handle_message(core, messages, "cancel")
         self.assertIn("cancel", reply.lower())
 
-    def test_ambiguous_voice_confirmation_rejected(self):
-        """A generic 'yes' must not authorise a sensitive action."""
-        from tools.approval import _voice_sensitive_match, _sensitive_phrase
-        phrase = _sensitive_phrase("create_apple_note", {"title": "My Note", "body": "x"})
-        self.assertFalse(_voice_sensitive_match("yes", phrase))
-        self.assertFalse(_voice_sensitive_match("okay", phrase))
-        self.assertFalse(_voice_sensitive_match("sure do it", phrase))
-        self.assertFalse(_voice_sensitive_match("yeah", phrase))
+    def test_voice_cannot_authorize_sensitive_action(self):
+        """Even during voice mode, HIGH-risk actions require typed CONFIRM."""
+        engine, registry = _engine(AutonomyMode.CONTROLLED)
+        handler = registry.get("create_apple_note").handler
+        with patch.object(voice_confirm, "ask", side_effect=AssertionError("asked by voice")), \
+             patch("builtins.input", return_value="yes"):
+            grant = engine.request_approval("create_apple_note", {"title": "My Note", "body": "x"})
+        self.assertIsNone(grant)
+        handler.assert_not_called()
 
-    def test_correct_phrase_accepted(self):
-        from tools.approval import _voice_sensitive_match, _sensitive_phrase
-        phrase = _sensitive_phrase("create_apple_note", {"title": "My Note", "body": "x"})
-        self.assertTrue(_voice_sensitive_match(phrase, phrase))
-        # Allow minor noise.
-        self.assertTrue(_voice_sensitive_match("okay " + phrase, phrase))
+    def test_typed_confirm_authorizes_sensitive_action_in_voice_mode(self):
+        engine, registry = _engine(AutonomyMode.CONTROLLED)
+        handler = registry.get("create_apple_note").handler
+        with patch.object(voice_confirm, "ask", side_effect=AssertionError("asked by voice")), \
+             patch("builtins.input", return_value="CONFIRM"):
+            grant = engine.request_approval("create_apple_note", {"title": "My Note", "body": "x"})
+        self.assertIsNotNone(grant)
+        result = engine.execute("create_apple_note", {"title": "My Note", "body": "x"}, approval_grant=grant)
+        self.assertTrue(result.success)
+        handler.assert_called_once()
 
 
 if __name__ == "__main__":

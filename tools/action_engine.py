@@ -198,6 +198,7 @@ class ActionEngine:
         if tool is None:
             record_security_event(
                 "authorization_denied", operation="unregistered_tool",
+                request_id=request_id,
                 decision="denied", reason_code="tool_not_registered",
                 source="action_engine",
                 policy_mode=self.permission_manager.policy.mode.value,
@@ -212,6 +213,7 @@ class ActionEngine:
         if not valid:
             record_security_event(
                 "authorization_denied", operation=tool_name,
+                request_id=request_id,
                 decision="denied", reason_code="invalid_arguments",
                 source="action_engine",
                 policy_mode=self.permission_manager.policy.mode.value,
@@ -236,6 +238,7 @@ class ActionEngine:
             if approval_grant is None:
                 record_security_event(
                     "authorization_denied", operation=tool_name,
+                    request_id=request_id,
                     decision="denied", reason_code="approval_required",
                     source="action_engine",
                     policy_mode=self.permission_manager.policy.mode.value,
@@ -257,6 +260,8 @@ class ActionEngine:
             if not approved:
                 record_security_event(
                     "authorization_denied", operation=tool_name,
+                    request_id=request_id,
+                    grant_id=approval_grant.grant_id,
                     decision="denied", reason_code="invalid_or_expired_grant",
                     source="action_engine",
                     policy_mode=self.permission_manager.policy.mode.value,
@@ -269,6 +274,7 @@ class ActionEngine:
         else:
             record_security_event(
                 "authorization_denied", operation=tool_name,
+                request_id=request_id,
                 decision="denied", reason_code="unknown_policy_decision",
                 source="action_engine",
                 policy_mode=self.permission_manager.policy.mode.value,
@@ -282,7 +288,7 @@ class ActionEngine:
         try:
             record_security_event(
                 "action_execution_started", operation=tool_name,
-                request_id=approval_grant.request_id if approval_grant else None,
+                request_id=request_id,
                 grant_id=approval_grant.grant_id if approval_grant else None,
                 decision="started", source="action_engine",
                 policy_mode=self.permission_manager.policy.mode.value,
@@ -291,7 +297,7 @@ class ActionEngine:
             result_data = tool.handler(**arguments)
             record_security_event(
                 "action_executed", operation=tool_name,
-                request_id=approval_grant.request_id if approval_grant else None,
+                request_id=request_id,
                 grant_id=approval_grant.grant_id if approval_grant else None,
                 decision="success", source="action_engine",
                 policy_mode=self.permission_manager.policy.mode.value,
@@ -301,7 +307,7 @@ class ActionEngine:
         except Exception as exc:
             record_security_event(
                 "action_failed", operation=tool_name,
-                request_id=approval_grant.request_id if approval_grant else None,
+                request_id=request_id,
                 grant_id=approval_grant.grant_id if approval_grant else None,
                 decision="failed", reason_code="handler_exception",
                 source="action_engine",

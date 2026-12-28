@@ -20,6 +20,14 @@ class AutonomyMode(Enum):
     MAXIMUM = "maximum"
 
 
+# Safe default when no policy file exists yet:
+# - LOW-risk read-only/local actions run automatically.
+# - MODERATE-risk actions require explicit user approval.
+# - HIGH-risk actions ALWAYS require strong typed CONFIRM.
+# Missing configuration never silently grants MAXIMUM autonomy.
+DEFAULT_AUTONOMY_MODE = AutonomyMode.CONTROLLED
+
+
 class ActionRisk(Enum):
     LOW = "low"
     MODERATE = "moderate"
@@ -43,24 +51,47 @@ class AutonomyPolicy:
     def __init__(self, mode=None, *, path=None):
         self.path = Path(path) if path else POLICY_PATH
         if mode is None:
-            mode = AutonomyMode.MAXIMUM
-            try:
-                saved = json.loads(self.path.read_text(encoding="utf-8"))
-                mode = AutonomyMode(saved["mode"])
-            except FileNotFoundError:
-                pass
-            except (KeyError, TypeError, ValueError, json.JSONDecodeError):
-                mode = AutonomyMode.RESTRICTED
-                from security.audit import record_security_event
-                record_security_event("policy_load_failed", operation="autonomy_mode",
-                                      decision="fallback_restricted",
-                                      reason_code="invalid_policy_file",
-                                      source="policy_loader", policy_mode=mode.value,
-                                      policy_version=POLICY_VERSION)
+            mode = self._load_mode()
         if not isinstance(mode, AutonomyMode):
             raise ValueError("Invalid autonomy mode.")
         self._mode = mode
         self._lock = threading.RLock()
+
+    def _load_mode(self):
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return DEFAULT_AUTONOMY_MODE
+        except (OSError, UnicodeDecodeError):
+            record_security_event(
+                "policy_load_failed", operation="autonomy_mode",
+                decision="fallback_restricted",
+                reason_code="unreadable_policy_file",
+                source="policy_loader", policy_mode=AutonomyMode.RESTRICTED.value,
+                policy_version=POLICY_VERSION,
+            )
+            return AutonomyMode.RESTRICTED
+
+        try:
+            saved = json.loads(raw)
+            if not isinstance(saved, dict):
+                raise ValueError("Policy configuration must be a JSON object.")
+            version = saved.get("policy_version")
+            if version is not None and str(version) != POLICY_VERSION:
+                raise ValueError("Unsupported policy version.")
+            raw_mode = saved["mode"]
+            if not isinstance(raw_mode, str):
+                raise ValueError("Policy mode must be a string.")
+            return AutonomyMode(raw_mode)
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            record_security_event(
+                "policy_load_failed", operation="autonomy_mode",
+                decision="fallback_restricted",
+                reason_code="invalid_policy_file",
+                source="policy_loader", policy_mode=AutonomyMode.RESTRICTED.value,
+                policy_version=POLICY_VERSION,
+            )
+            return AutonomyMode.RESTRICTED
 
     @property
     def mode(self):
@@ -101,10 +132,11 @@ class AutonomyPolicy:
         with self._lock:
             old = self._mode
             request = {"old_mode": old.value, "new_mode": mode.value}
+            request_id = getattr(authorization, "request_id", None) if authorization is not None else None
             if not consume_authorization(
                 authorization, "policy_change", request,
                 resource_id="autonomy-mode",
-                request_id=authorization.request_id if authorization else None,
+                request_id=request_id,
                 policy_version=POLICY_VERSION,
             ):
                 record_security_event("authorization_denied", operation="policy_change",

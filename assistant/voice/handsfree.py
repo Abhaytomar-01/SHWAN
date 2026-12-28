@@ -215,7 +215,7 @@ def run(handle, is_exit, speaker, language):
                 continue
             if is_exit(text):
                 return
-            reply = handle(text, language=language)
+            reply = handle(text, language=language, source="voice")
             if reply:
                 print(f"\nSHWAN: {reply}\n")
                 if speaker:

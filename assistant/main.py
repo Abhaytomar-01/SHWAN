@@ -1599,7 +1599,7 @@ def _apple_note_command(text: str):
     return None
 
 
-def handle_message(core, messages, user_input, *, reply_language=None):
+def handle_message(core, messages, user_input, *, reply_language=None, source="text"):
     try:
         command = model_command(user_input)
     except Exception as error:
@@ -1607,10 +1607,12 @@ def handle_message(core, messages, user_input, *, reply_language=None):
     if command is not None:
         return command
     with model_turn(user_input):
-        return _handle_message(core, messages, user_input, reply_language=reply_language)
+        return _handle_message(
+            core, messages, user_input, reply_language=reply_language, source=source
+        )
 
 
-def _handle_message(core, messages, user_input, *, reply_language=None):
+def _handle_message(core, messages, user_input, *, reply_language=None, source="text"):
     """Process one user turn through every route.
 
     Every route records exactly one user message and one assistant message
@@ -1726,6 +1728,17 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
             entry["completed_steps"] = list(getattr(result, "execution_records", []))
         messages.append(entry)
         return result.message
+
+    # ------------------------------------------------------------------
+    # Resume interrupted / pending Intelligence 2.0 task
+    # ------------------------------------------------------------------
+    if core is not None and re.fullmatch(
+        r"\s*(?:resume|continue)(?:\s+(?:the|my|last|interrupted))?\s+task[?.!\s]*|"
+        r"\s*pick\s+up\s+where\s+we\s+left\s+off[?.!\s]*",
+        user_input, re.I,
+    ):
+        resumed = core.resume_task(reply_language=reply_language)
+        return _record(resumed.message)
 
     # ------------------------------------------------------------------
     # Task list commands
@@ -2059,6 +2072,7 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
     result = core.process_message(
         user_input, messages, get_context_memories(user_input),
         reply_language=reply_language,
+        provenance=source,
     )
 
     if result.kind == "planning_error":
@@ -2105,8 +2119,17 @@ def main(*, voice_only=False):
         return
 
     try:
-
-        core = SHWANCore(chat_model=CHAT_MODEL)
+        from assistant.intelligence.task_store import TaskStore
+        from memory.database import get_cipher
+        cipher = get_cipher()
+        task_store = TaskStore(
+            encrypt=lambda s: cipher.encrypt(s.encode("utf-8")),
+            decrypt=lambda b: cipher.decrypt(b).decode("utf-8"),
+        )
+        recovered = task_store.mark_interrupted_running_tasks()
+        if recovered:
+            print(f"[Recovered {recovered} interrupted task(s)]")
+        core = SHWANCore(chat_model=CHAT_MODEL, task_store=task_store)
 
         print("SHWAN Core initialized.")
 
@@ -2129,7 +2152,9 @@ def main(*, voice_only=False):
     if voice_only:
         print("\nSHWAN is ready in hands-free voice mode.")
         voice_session.run(
-            lambda text, language: handle_message(core, messages, text, reply_language=language),
+            lambda text, language, source="voice": handle_message(
+                core, messages, text, reply_language=language, source=source
+            ),
             lambda text: (core.recognize_intent(text) or {}).get("intent") == "exit",
             hands_free=True,
         )
@@ -2164,7 +2189,9 @@ def main(*, voice_only=False):
             elif user_input in ("/voice", "/ptt"):
 
                 voice_session.run(
-                    lambda text, language: handle_message(core, messages, text, reply_language=language),
+                    lambda text, language, source="voice": handle_message(
+                        core, messages, text, reply_language=language, source=source
+                    ),
                     lambda text: (core.recognize_intent(text) or {}).get("intent") == "exit",
                     hands_free=user_input == "/voice",
                 )

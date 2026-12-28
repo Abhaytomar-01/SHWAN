@@ -2,6 +2,7 @@
 
 from memory import database
 from memory.authorization import (
+    MemoryWriteGrant,
     request_memory_write_approval, request_memory_maintenance_grant,
 )
 from security.audit import record_security_event
@@ -48,15 +49,18 @@ def authorize_user_write(operation, request, prompt, *, resource_id=None,
 
 
 def _require_grant(authorization, operation):
-    if authorization is None:
+    if not isinstance(authorization, MemoryWriteGrant):
         raise PermissionError(f"Authorization is required for {operation}.")
 
 
 def _failed(authorization, operation):
-    record_security_event("memory_write_failed", operation=operation,
-                          request_id=authorization.request_id,
-                          grant_id=authorization.grant_id, decision="failed",
-                          reason_code="storage_exception", source=authorization.source)
+    record_security_event(
+        "memory_write_failed", operation=operation,
+        request_id=getattr(authorization, "request_id", None),
+        grant_id=getattr(authorization, "grant_id", None), decision="failed",
+        reason_code="storage_exception",
+        source=getattr(authorization, "source", None),
+    )
 
 
 def save_memory(category, content, embedding=None, memory_type=None, subject=None,
