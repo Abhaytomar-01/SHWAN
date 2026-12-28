@@ -42,6 +42,7 @@ from memory.v2.statements import (
     relationship_answer, relationship_statement,
 )
 from memory.v2.retrieval import retrieve
+from memory import tasks as task_list
 
 
 # =====================================
@@ -1578,6 +1579,10 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
             {"role": "assistant", "content": reply},
         ])
         return reply
+
+    task_reply = task_list.handle_command(user_input)
+    if task_reply is not None:
+        return remember_origin_exchange(task_reply)
 
     note = note_command(user_input)
     if (note is None and messages and messages[-1].get("role") == "assistant"
