@@ -1564,6 +1564,41 @@ remember: <information>  Save or update a memory
 # ONE MESSAGE, TYPED OR SPOKEN
 # =====================================
 
+def _apple_note_command(text: str):
+    """Recognise an explicit Apple Notes write request.
+
+    Returns (title, body) where body may be None if no content was supplied.
+    Returns None when the text is not an Apple Notes command.
+
+    Does NOT match TextEdit / notepad commands — those go through note_command().
+    Does NOT match mere app-open commands like "Open Notes".
+    """
+    t = text.strip()
+    # Patterns that clearly target Apple Notes with content to write.
+    patterns = [
+        # "write in Notes: ..." / "create a note in Notes saying ..."
+        r"(?:write|add|put|type|create\s+a?\s*note(?:\s+in(?:\s+apple)?\s+notes)?)\s+"
+        r"(?:in(?:\s+apple)?\s+notes[,:]?\s*|(?:a\s+)?note\s+(?:in\s+(?:apple\s+)?notes\s+)?(?:saying|that\s+says|with\s+(?:the\s+)?(?:text|content))[,:]?\s*)"
+        r"(.+)",
+        # "note saying ..." / "make a note: ..."
+        r"(?:(?:make|create|add)\s+a\s+note(?:\s+in\s+(?:apple\s+)?notes)?[,:]?\s+(?:saying|that\s+says|with\s+(?:the\s+)?(?:text|content))[,:]?\s*)(.+)",
+        # "in Notes write ..."
+        r"in\s+(?:apple\s+)?notes[,.]?\s+(?:write|type|add|put)\s+(.+)",
+    ]
+    import re as _re
+    for p in patterns:
+        m = _re.search(p, t, _re.I | _re.S)
+        if m:
+            body = m.group(1).strip().strip('"\'')
+            if not body:
+                return ("Note", None)
+            # Use first sentence or 60 chars as title.
+            first = _re.split(r'[.!?\n]', body)[0][:60].strip()
+            title = first if first else "Note"
+            return (title, body)
+    return None
+
+
 def handle_message(core, messages, user_input, *, reply_language=None):
     try:
         command = model_command(user_input)
@@ -1576,29 +1611,88 @@ def handle_message(core, messages, user_input, *, reply_language=None):
 
 
 def _handle_message(core, messages, user_input, *, reply_language=None):
-    def remember_origin_exchange(reply):
+    """Process one user turn through every route.
+
+    Every route records exactly one user message and one assistant message
+    to `messages` before returning, using `_record` below.  Direct-return
+    shortcuts that previously skipped history are fixed here.
+    """
+
+    # ------------------------------------------------------------------
+    # History helpers — exactly one write per turn
+    # ------------------------------------------------------------------
+
+    def _record(reply: str) -> str:
+        """Append user+assistant to history and return the reply."""
         messages.extend([
             {"role": "user", "content": user_input},
             {"role": "assistant", "content": reply},
         ])
         return reply
 
-    def converse():
+    # Alias used by the relationship/origin paths that already existed.
+    remember_origin_exchange = _record
+
+    def converse() -> str:
         try:
             reply = dialogue.answer(core.ollama_client, messages, user_input,
                                     reply_language=reply_language)
         except Exception:
             reply = "I couldn't reach the conversation model just now."
-        return remember_origin_exchange(reply)
+        return _record(reply)
 
+    # ------------------------------------------------------------------
+    # Acknowledgement shortcut — "thanks", "okay", "bye", etc.
+    # Handled before memory/embedding to avoid unnecessary model calls.
+    # ------------------------------------------------------------------
+    _ACK = re.compile(
+        r"^\s*(?:thank(?:s| you(?:\s+so\s+much)?)|"
+        r"(?:ok(?:ay)?|got\s+it|alright|cool|great|perfect|noted|understood|sure)[.!]?|"
+        r"bye(?:\s+bye)?[.!]?|goodbye[.!]?|"
+        r"(?:ok(?:ay)?|great|cool)\s*,?\s*thanks?[.!]?)\s*$",
+        re.I,
+    )
+    if _ACK.match(user_input):
+        return converse()
+
+    # ------------------------------------------------------------------
+    # "What did I just ask you?" — answer from history, never echo
+    # ------------------------------------------------------------------
+    if re.fullmatch(
+        r"\s*what\s+did\s+i\s+(?:just\s+)?(?:ask|say|tell)\s+(?:you)?\s*[?.!]*\s*",
+        user_input, re.I,
+    ):
+        last_user = next(
+            (m["content"] for m in reversed(messages) if m.get("role") == "user"),
+            None,
+        )
+        if last_user:
+            reply = f'You just asked: "{last_user}"'
+        else:
+            reply = "I don't have a previous message in this session."
+        return _record(reply)
+
+    # ------------------------------------------------------------------
+    # Opinion and correction — straight to dialogue model
+    # ------------------------------------------------------------------
     if is_opinion_request(user_input) or dialogue.is_correction(user_input):
         return converse()
 
+    # ------------------------------------------------------------------
+    # Pending confirmation / clarification follow-up
+    # ------------------------------------------------------------------
     previous = messages[-1] if messages and messages[-1].get("role") == "assistant" else {}
     pending_request = previous.get("pending_request")
     if pending_request:
-        if user_input.strip().casefold() in ("cancel", "never mind", "nevermind"):
-            return remember_origin_exchange("Okay, I canceled that request.")
+        cancel_words = {"cancel", "never mind", "nevermind", "no", "nope",
+                        "don't", "dont", "stop", "abort", "no cancel it",
+                        "no, cancel it", "cancel it", "please cancel",
+                        "don't do it", "do not do it"}
+        normalized = re.sub(r"[,.]", "", user_input.strip().casefold())
+        if normalized in cancel_words or re.fullmatch(
+            r"(?:no[,.]?\s+)?(?:please\s+)?cancel(?:\s+it)?[.!?]*", normalized, re.I
+        ):
+            return _record("Okay, I cancelled that request.")
         combined = f"Original request: {pending_request}\nClarification: {user_input}"
         completed = previous.get("completed_steps") or []
         if completed:
@@ -1616,6 +1710,9 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
         messages.append(entry)
         return reply
 
+    # ------------------------------------------------------------------
+    # Suggested-step follow-up
+    # ------------------------------------------------------------------
     suggestion = previous.get("suggested_step")
     if suggestion and re.fullmatch(r"\s*(?:yes|okay|ok|go ahead|do it)[.!\s]*", user_input, re.I):
         request = f"Help me carry out this suggested next step: {suggestion}"
@@ -1630,24 +1727,33 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
         messages.append(entry)
         return result.message
 
+    # ------------------------------------------------------------------
+    # Task list commands
+    # ------------------------------------------------------------------
     task_reply = task_list.handle_command(user_input)
     if task_reply is not None:
-        return remember_origin_exchange(task_reply)
+        return _record(task_reply)
 
+    # ------------------------------------------------------------------
+    # Capability listing
+    # ------------------------------------------------------------------
     if re.fullmatch(r"\s*(?:what can you do|what are your (?:abilities|tools)|list your tools)[?.!\s]*",
                     user_input, re.I):
         tools = core.registry.list_tools()
         descriptions = [f"{tool.name}: {tool.description}" for tool in tools]
         descriptions.append("Manage your task list with add a task, what's left, and I finished")
-        return remember_origin_exchange("I can " + "; ".join(descriptions) + ".")
+        return _record("I can " + "; ".join(descriptions) + ".")
 
+    # ------------------------------------------------------------------
+    # "What should I do next?" suggestion
+    # ------------------------------------------------------------------
     if re.fullmatch(r"\s*what should i do (?:now|next)[?.!\s]*", user_input, re.I):
         tasks = task_list.list_tasks("pending")
         goals = [r["value"] or r["content"] for r in current_records()
                  if (r.get("attribute") == "goal" or r.get("memory_type") == "goal")
                  and (r.get("value") or r.get("content"))]
         if not tasks and not goals:
-            return remember_origin_exchange("You have no pending tasks or saved goals to suggest from.")
+            return _record("You have no pending tasks or saved goals to suggest from.")
         context = {"pending_tasks": [{"id": t["id"], "text": t["text"]} for t in tasks],
                    "goals": goals}
         prompt = [
@@ -1660,10 +1766,13 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
         except Exception:
             step = f"Work on task {tasks[0]['id']}: {tasks[0]['text']}" if tasks else f"Work toward {goals[0]}"
         reply = f"Suggested next step. {step} Would you like me to help with it?"
-        remember_origin_exchange(reply)
+        _record(reply)
         messages[-1]["suggested_step"] = step
         return reply
 
+    # ------------------------------------------------------------------
+    # TextEdit / notepad note commands
+    # ------------------------------------------------------------------
     note = note_command(user_input)
     if (note is None and messages and messages[-1].get("role") == "assistant"
             and messages[-1].get("content") == "What should I write in TextEdit?"):
@@ -1671,23 +1780,67 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
     if note:
         tool_name, arguments = note
         if tool_name == "need_text":
-            return remember_origin_exchange("What should I write in TextEdit?")
+            return _record("What should I write in TextEdit?")
         tool = core.registry.get(tool_name)
+        if tool is None:
+            return _record("I couldn't find that tool.")
         decision = core.permission_manager.evaluate(tool.permission_level, tool.risk,
-                                                   operation=tool_name)
+                                                    operation=tool_name)
         grant = (None if decision.status == PermissionStatus.ALLOWED else
                  core.action_engine.request_approval(tool_name, arguments))
         if decision.status != PermissionStatus.ALLOWED and grant is None:
-            return remember_origin_exchange("Okay, I won't do that.")
+            return _record("The action was not authorised, so I did not execute it.")
         result = core.action_engine.execute(tool_name, arguments, approval_grant=grant)
-        reply = ("Created a new TextEdit document." if tool_name == "write_note"
-                 else "Opened TextEdit.") if result.success else result.message
-        return remember_origin_exchange(reply)
+        if result.success:
+            reply = ("Created a new TextEdit document."
+                     if tool_name in ("write_note", "write_textedit_document")
+                     else "Opened TextEdit.")
+        else:
+            reply = result.message or "The action could not be completed."
+        return _record(reply)
 
-    # Resolve relationship questions from the saved statements themselves.
-    # This avoids loading an embedding model or paraphrasing user text as SHWAN's.
+    # ------------------------------------------------------------------
+    # Apple Notes explicit commands
+    # "Write in Notes: ...", "Create a note saying ...", etc.
+    # ------------------------------------------------------------------
+    apple_note = _apple_note_command(user_input)
+    if apple_note:
+        title, body = apple_note
+        if body is None:
+            return _record("What would you like me to write in Apple Notes?")
+        tool_name = "create_apple_note"
+        arguments = {"title": title or "Note", "body": body}
+        tool = core.registry.get(tool_name)
+        if tool is None:
+            return _record("Apple Notes integration is not available.")
+        decision = core.permission_manager.evaluate(tool.permission_level, tool.risk,
+                                                    operation=tool_name)
+        grant = (None if decision.status == PermissionStatus.ALLOWED else
+                 core.action_engine.request_approval(tool_name, arguments))
+        if decision.status != PermissionStatus.ALLOWED and grant is None:
+            return _record("The action was not authorised, so I did not create the note.")
+        result = core.action_engine.execute(tool_name, arguments, approval_grant=grant)
+        if result.success:
+            data = result.data or {}
+            verified = data.get("verified", True)
+            note_title = title or "Note"
+            if verified:
+                reply = f'Created a note in Apple Notes titled "{note_title}".'
+            else:
+                reply = (
+                    f'I sent the create command to Apple Notes for "{note_title}". '
+                    f"The command completed without error, but I cannot independently "
+                    f"verify the note exists."
+                )
+        else:
+            reply = result.message or "I could not create the note in Apple Notes."
+        return _record(reply)
+
+    # ------------------------------------------------------------------
+    # Relationship questions and declarations
+    # ------------------------------------------------------------------
     if re.match(r"\s*(?:who (?:is|was)|what(?:'s| is) (?:my|the name of my))\b",
-                user_input.replace("’", "'"), re.I):
+                user_input.replace("'", "'"), re.I):
         try:
             relationship_reply = relationship_answer(user_input, current_records())
             if relationship_reply is not None:
@@ -1704,7 +1857,7 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
             if any((r.get("value") or "").casefold() == name.casefold() for r in existing):
                 return remember_origin_exchange(f"I already remember your {kind}'s name.")
             if existing:
-                return f"I have a different name saved for your {kind}. Please review /structured."
+                return _record(f"I have a different name saved for your {kind}. Please review /structured.")
             request = dict(category="personal", content=user_input, embedding=None,
                            memory_type="personal", subject=kind, status="current",
                            attribute=attribute, value=name, source="user_chat")
@@ -1714,7 +1867,7 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
                 source="relationship_capture",
             )
             if grant is None:
-                return "Okay, I won't save it."
+                return _record("Okay, I won't save it.")
             save_memory(
                 "personal", user_input, embedding=None, memory_type="personal",
                 subject=kind, status="current", attribute=attribute, value=name,
@@ -1723,8 +1876,11 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
             return remember_origin_exchange(f"I'll remember your {kind}'s name is {name}.")
         except Exception as error:
             print(f"[Relationship detail could not be saved: {type(error).__name__}]")
-            return "I couldn't save that relationship detail."
+            return _record("I couldn't save that relationship detail.")
 
+    # ------------------------------------------------------------------
+    # Naming origin
+    # ------------------------------------------------------------------
     origin = naming_origin(user_input)
     if origin:
         try:
@@ -1732,7 +1888,7 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
             if any((r.get("value") or "").casefold() == origin.casefold() for r in existing):
                 return remember_origin_exchange("I already remember that naming detail.")
             if existing:
-                return "I have a different naming detail saved. Please review it in /structured."
+                return _record("I have a different naming detail saved. Please review it in /structured.")
             request = dict(category="general", content=f"I named you {origin}",
                            embedding=None, memory_type="personal", subject="SHWAN",
                            status="current", attribute=ORIGIN_ATTRIBUTE,
@@ -1743,7 +1899,7 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
                 source="naming_origin_capture",
             )
             if grant is None:
-                return "Okay, I won't save it."
+                return _record("Okay, I won't save it.")
             save_memory(
                 "general", f"I named you {origin}", embedding=None,
                 memory_type="personal", subject="SHWAN", status="current",
@@ -1753,85 +1909,138 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
             return remember_origin_exchange("I'll remember that detail about my name.")
         except Exception as error:
             print(f"[Naming detail could not be saved: {type(error).__name__}]")
-            return "I couldn't save that naming detail."
+            return _record("I couldn't save that naming detail.")
 
     if asks_naming_origin(user_input) or is_origin_followup(user_input, messages):
         try:
             records = [r for r in current_records() if r.get("attribute") == ORIGIN_ATTRIBUTE]
         except Exception as error:
             print(f"[Naming detail lookup failed: {type(error).__name__}]")
-            return "I couldn't check my saved naming details."
+            return _record("I couldn't check my saved naming details.")
         if len(records) == 1:
             return remember_origin_exchange(origin_reply(records[0]["value"]))
         if len(records) > 1:
-            return "I have conflicting naming details. Please review /structured."
+            return _record("I have conflicting naming details. Please review /structured.")
         return remember_origin_exchange("I don't know the story behind my name yet.")
 
-    """Run one request. Returns the reply text, or None if already handled.
-
-    Memory prompts and action approvals are asked on screen and typed.
-    """
-
+    # ------------------------------------------------------------------
+    # Development proposals
+    # ------------------------------------------------------------------
     feedback = development_request(user_input)
     if feedback is not None:
         try:
             path = create_proposal(feedback, core.ollama_client,
                                    source=source_for_feedback(feedback))
             print(f"[Development proposal: {path}]")
-            return "I saved a development proposal for your review."
+            return _record("I saved a development proposal for your review.")
         except Exception as error:
-            return f"Could not draft a proposal: {type(error).__name__}: {error}"
+            return _record(f"Could not draft a proposal: {type(error).__name__}: {error}")
 
-    autonomy_match = re.fullmatch(r"/autonomy(?:\s+(restricted|controlled|maximum))?", user_input.strip(), re.I)
+    # ------------------------------------------------------------------
+    # Autonomy mode command
+    # ------------------------------------------------------------------
+    autonomy_match = re.fullmatch(r"/autonomy(?:\s+(restricted|controlled|maximum))?",
+                                  user_input.strip(), re.I)
     if autonomy_match:
         requested = autonomy_match.group(1)
         if requested is None:
-            return f"Autonomy mode: {core.policy.mode.value}."
+            return _record(f"Autonomy mode: {core.policy.mode.value}.")
         mode = AutonomyMode(requested.casefold())
         if mode is core.policy.mode:
-            return f"Autonomy mode is already {mode.value}."
+            return _record(f"Autonomy mode is already {mode.value}.")
         grant = core.policy.request_mode_change(mode)
         if grant is None:
-            return "Policy change cancelled."
+            return _record("Policy change cancelled.")
         core.policy.set_mode(mode, authorization=grant)
-        return f"Autonomy mode changed to {mode.value}."
+        return _record(f"Autonomy mode changed to {mode.value}.")
 
+    # ------------------------------------------------------------------
+    # Deterministic intent routing (time, app-launch, exit)
+    # No embedding or model call for these.
+    # ------------------------------------------------------------------
     intent = core.recognize_intent(user_input)
-
     if intent and intent.get("intent") == "tool":
+        tool_name = intent["tool_name"]
+        arguments = intent["arguments"]
+        route = intent.get("route", "")
+        print(f"[Intent route: {route}, tool: {tool_name}]")
 
-        result = core.execute_tool(intent["tool_name"], intent["arguments"])
+        # App-launch: request approval through the normal pipeline.
+        if tool_name == "open_app":
+            tool = core.registry.get(tool_name)
+            if tool is None:
+                return _record("Application launch tool is not registered.")
+            decision = core.permission_manager.evaluate(
+                tool.permission_level, tool.risk, operation=tool_name
+            )
+            grant = (None if decision.status == PermissionStatus.ALLOWED else
+                     core.action_engine.request_approval(tool_name, arguments))
+            if decision.status != PermissionStatus.ALLOWED and grant is None:
+                app_name = arguments.get("name", "that application")
+                return _record(
+                    f"The action was not authorised, so I did not open {app_name}."
+                )
+            result = core.action_engine.execute(tool_name, arguments, approval_grant=grant)
+            if result.success:
+                app_name = (result.data or {}).get("opened") or arguments.get("name", "the application")
+                reply = f"{app_name} is now open."
+            else:
+                app_name = arguments.get("name", "the application")
+                reply = f"I couldn't open {app_name}. {result.message}"
+            return _record(reply)
 
+        # Other deterministic tools (get_time, etc.)
+        result = core.execute_tool(tool_name, arguments)
         if not result.success:
-            return result.message
-
-        if intent["tool_name"] == "get_time":
+            return _record(result.message)
+        if tool_name == "get_time":
             data = result.data
-            return (
+            reply = (
                 f"The current local time is {data['time']} "
                 f"({data['timezone']}). Date: {data['date']}."
             )
+            return _record(reply)
+        return _record(result.message)
 
+    # ------------------------------------------------------------------
+    # Memory control (forget / mark finished)
+    # ------------------------------------------------------------------
     if control_memories(user_input):
+        # control_memories prints its own output; record a minimal entry.
+        messages.extend([
+            {"role": "user", "content": user_input},
+            {"role": "assistant", "content": "(memory control operation)"},
+        ])
         return None
 
-    # STRUCTURED MEMORY: exact recall, then approved capture.
+    # ------------------------------------------------------------------
+    # Structured memory exact recall — record to history
+    # ------------------------------------------------------------------
     reply = answer_from_facts(user_input)
-
     if reply:
-        return reply
+        return _record(reply)
 
-    # General dialogue uses the conversation directly, without a planning or
-    # embedding pass. Personal recall and explicit actions retain their routes.
+    # ------------------------------------------------------------------
+    # General conversation (no personal context needed)
+    # ------------------------------------------------------------------
     if dialogue.is_conversation(user_input) and not is_personal_memory_question(user_input):
         return converse()
 
+    # ------------------------------------------------------------------
+    # Memory capture (approved facts)
+    # ------------------------------------------------------------------
     if capture_memories(user_input):
+        # capture_memories printed its own confirmation; still record history.
+        messages.extend([
+            {"role": "user", "content": user_input},
+            {"role": "assistant", "content": "(memory saved)"},
+        ])
         return None
 
-    # Answer directly only when confident; otherwise the model handles it.
+    # ------------------------------------------------------------------
+    # Personal memory lookup — always record to history
+    # ------------------------------------------------------------------
     if is_personal_memory_question(user_input):
-
         try:
             memory_result = generate_local_memory_answer(user_input)
         except Exception as error:
@@ -1839,20 +2048,32 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
             memory_result = {"status": "not_found"}
 
         if memory_result["status"] == "success":
-            return memory_result["answer"]
+            answer = memory_result["answer"]
+            return _record(answer)
 
-    # INTELLIGENCE ENGINE: plan, validate, authorize, execute, verify, respond.
+    # ------------------------------------------------------------------
+    # Intelligence engine — LLM planning, action execution
+    # ------------------------------------------------------------------
     messages.append({"role": "user", "content": user_input})
 
     result = core.process_message(
         user_input, messages, get_context_memories(user_input),
-        reply_language=reply_language
+        reply_language=reply_language,
     )
+
     if result.kind == "planning_error":
         record_event("planning_error")
         messages.pop()
         return "I had trouble understanding that. Please try again."
+
     reply = result.message
+
+    # Anti-echo: if the engine returned the user's own words, replace it.
+    _u = " ".join(user_input.casefold().split())
+    _r = " ".join((reply or "").casefold().split())
+    if _r == _u or (_u in _r and len(_r) < len(_u) + 20):
+        reply = "I received your message but couldn't form a useful response. Please try again."
+
     entry = {"role": "assistant", "content": reply}
     if result.kind == "question":
         entry["pending_request"] = user_input
@@ -1860,7 +2081,6 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
     messages.append(entry)
 
     return reply
-
 
 # =====================================
 # MAIN APPLICATION

@@ -1,5 +1,22 @@
+"""ActionEngine — the authoritative execution boundary for SHWAN.
 
-from dataclasses import dataclass
+Execution status is determined here and must not be overridden by the
+response generator or any other caller.  The LLM is untrusted.
+
+Status values
+-------------
+success          — handler ran and returned a result without raising.
+failed           — handler raised an exception.
+not_approved     — user rejected the approval prompt.
+not_authorized   — no approval grant was supplied when one was required.
+invalid_grant    — grant was expired, consumed, or did not match.
+invalid_args     — argument schema validation failed.
+tool_not_found   — the requested tool is not registered.
+unknown_policy   — the policy returned an unrecognised decision.
+"""
+
+from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any
 from uuid import uuid4
 
@@ -10,11 +27,35 @@ from security.audit import record_security_event
 from tools.policy import POLICY_VERSION
 
 
+class ExecutionStatus(Enum):
+    SUCCESS = "success"
+    FAILED = "failed"
+    NOT_APPROVED = "not_approved"
+    NOT_AUTHORIZED = "not_authorized"
+    INVALID_GRANT = "invalid_grant"
+    INVALID_ARGS = "invalid_args"
+    TOOL_NOT_FOUND = "tool_not_found"
+    UNKNOWN_POLICY = "unknown_policy"
+
+
 @dataclass
 class ActionResult:
     success: bool
     message: str
     data: Any = None
+    status: ExecutionStatus = field(default=ExecutionStatus.FAILED)
+
+    # Convenience constructor helpers ----------------------------------------
+
+    @classmethod
+    def ok(cls, data: Any = None, message: str = "Action executed successfully.") -> "ActionResult":
+        return cls(success=True, message=message, data=data, status=ExecutionStatus.SUCCESS)
+
+    @classmethod
+    def err(cls, status: ExecutionStatus, message: str) -> "ActionResult":
+        """Return a failure result. `success` is always False for non-SUCCESS status."""
+        assert status != ExecutionStatus.SUCCESS, "Use ActionResult.ok() for success."
+        return cls(success=False, message=message, data=None, status=status)
 
 
 class ActionEngine:
@@ -23,144 +64,92 @@ class ActionEngine:
         self,
         registry: ToolRegistry,
         permission_manager: PermissionManager,
-        approval_manager: ApprovalManager
+        approval_manager: ApprovalManager,
     ):
         self.registry = registry
         self.permission_manager = permission_manager
         self.approval_manager = approval_manager
 
-    # =====================================
-    # ARGUMENT VALIDATION
-    # =====================================
+    # =========================================================================
+    # Argument validation
+    # =========================================================================
 
-    def _validate_arguments(self, tool, arguments: dict):
-
+    def _validate_arguments(self, tool, arguments: dict) -> tuple[bool, str]:
         if not isinstance(arguments, dict):
             return False, "Arguments must be a dictionary."
-
         expected_parameters = tool.parameters
-
         if not isinstance(expected_parameters, dict):
             return False, "Tool parameter definition is invalid."
-
         required = expected_parameters.get("required", [])
         properties = expected_parameters.get("properties", {})
-
         if not isinstance(required, list):
             return False, "Required parameter definition is invalid."
-
         if not isinstance(properties, dict):
             return False, "Property definition is invalid."
-
         if any(not isinstance(name, str) for name in required):
             return False, "Required parameter definition is invalid."
-
         if any(not isinstance(name, str) for name in properties):
             return False, "Property definition is invalid."
-
         if any(name not in properties for name in required):
             return False, "Required parameter is missing from schema."
-
-        # Reject unexpected arguments.
         if any(name not in properties for name in arguments):
             return False, "Unexpected argument supplied."
-
-        # Check required arguments.
         for name in required:
-
             if name not in arguments:
                 return False, f"Missing required argument: {name}"
-
-        # Validate argument value types.
         for name, value in arguments.items():
-
             property_schema = properties[name]
-
             if not isinstance(property_schema, dict):
                 return False, f"Invalid schema for argument: {name}"
-
             expected_type = property_schema.get("type")
-
             if expected_type == "string":
-
                 valid_type = isinstance(value, str)
-
             elif expected_type == "integer":
-
-                valid_type = (
-                    isinstance(value, int)
-                    and not isinstance(value, bool)
-                )
-
+                valid_type = isinstance(value, int) and not isinstance(value, bool)
             elif expected_type == "number":
-
-                valid_type = (
-                    isinstance(value, (int, float))
-                    and not isinstance(value, bool)
-                )
-
+                valid_type = isinstance(value, (int, float)) and not isinstance(value, bool)
             elif expected_type == "boolean":
-
                 valid_type = isinstance(value, bool)
-
             elif expected_type == "object":
-
                 valid_type = isinstance(value, dict)
-
             elif expected_type == "array":
-
                 valid_type = isinstance(value, list)
-
             else:
-
                 return False, f"Unsupported argument type for: {name}"
-
             if not valid_type:
                 return False, f"Invalid type for argument: {name}"
-
         return True, "Arguments are valid."
 
-    # =====================================
-    # REQUEST APPROVAL
-    # =====================================
+    # =========================================================================
+    # Request approval
+    # =========================================================================
 
     def request_approval(
         self,
         tool_name: str,
-        arguments: dict
-    ) -> ApprovalGrant | None:
+        arguments: dict,
+    ) -> "ApprovalGrant | None":
 
         tool = self.registry.get(tool_name)
-
         if tool is None:
             return None
-
         valid, _ = self._validate_arguments(tool, arguments)
-
         if not valid:
             return None
-
         request_id = uuid4().hex
         decision = self.permission_manager.evaluate(
             tool.permission_level, tool.risk, operation=tool_name,
             request_id=request_id,
         )
-
         if decision.status == PermissionStatus.ALLOWED:
             return None
-
         if decision.status not in (
             PermissionStatus.REQUIRES_APPROVAL,
-            PermissionStatus.REQUIRES_STRONG_CONFIRMATION
+            PermissionStatus.REQUIRES_STRONG_CONFIRMATION,
         ):
             return None
-
         try:
-
-            approval_level = (
-                self._approval_level(tool.permission_level, decision.status)
-            )
-
+            approval_level = self._approval_level(tool.permission_level, decision.status)
             return self.approval_manager.request_approval(
                 tool_name,
                 arguments,
@@ -169,9 +158,7 @@ class ActionEngine:
                 policy_version=POLICY_VERSION,
                 request_id=request_id,
             )
-
         except (TypeError, ValueError):
-
             return None
 
     @staticmethod
@@ -181,79 +168,81 @@ class ActionEngine:
             return PermissionLevel.SENSITIVE
         return permission_level
 
-    # =====================================
-    # EXECUTE ACTION
-    # =====================================
+    # =========================================================================
+    # Execute action
+    # =========================================================================
 
     def execute(
         self,
         tool_name: str,
         arguments: dict,
-        approval_grant: ApprovalGrant | None = None
+        approval_grant: "ApprovalGrant | None" = None,
     ) -> ActionResult:
 
+        request_id = (
+            approval_grant.request_id
+            if isinstance(approval_grant, ApprovalGrant)
+            else uuid4().hex
+        )
+
+        record_security_event(
+            "action_requested", operation=tool_name,
+            request_id=request_id,
+            grant_id=approval_grant.grant_id if approval_grant else None,
+            source="action_engine",
+            policy_mode=self.permission_manager.policy.mode.value,
+        )
+
         # 1. Check tool registration.
-
         tool = self.registry.get(tool_name)
-        request_id = (approval_grant.request_id
-                      if isinstance(approval_grant, ApprovalGrant) else uuid4().hex)
-        record_security_event("action_requested", operation=tool_name,
-                              request_id=request_id,
-                              grant_id=approval_grant.grant_id if approval_grant else None,
-                              source="action_engine",
-                              policy_mode=self.permission_manager.policy.mode.value)
-
         if tool is None:
-            record_security_event("authorization_denied", operation="unregistered_tool",
-                                  decision="denied", reason_code="tool_not_registered",
-                                  source="action_engine",
-                                  policy_mode=self.permission_manager.policy.mode.value)
-            return ActionResult(
-                False,
-                "Tool is not registered."
+            record_security_event(
+                "authorization_denied", operation="unregistered_tool",
+                decision="denied", reason_code="tool_not_registered",
+                source="action_engine",
+                policy_mode=self.permission_manager.policy.mode.value,
+            )
+            return ActionResult.err(
+                ExecutionStatus.TOOL_NOT_FOUND,
+                "Tool is not registered.",
             )
 
         # 2. Validate arguments.
-
-        valid, message = self._validate_arguments(
-            tool,
-            arguments
-        )
-
+        valid, message = self._validate_arguments(tool, arguments)
         if not valid:
-            record_security_event("authorization_denied", operation=tool_name,
-                                  decision="denied", reason_code="invalid_arguments",
-                                  source="action_engine",
-                                  policy_mode=self.permission_manager.policy.mode.value)
-            return ActionResult(False, message)
+            record_security_event(
+                "authorization_denied", operation=tool_name,
+                decision="denied", reason_code="invalid_arguments",
+                source="action_engine",
+                policy_mode=self.permission_manager.policy.mode.value,
+            )
+            return ActionResult.err(ExecutionStatus.INVALID_ARGS, message)
 
-        # 3. Evaluate permissions.
-
+        # 3. Evaluate permissions (re-evaluated immediately before execution).
         decision = self.permission_manager.evaluate(
             tool.permission_level, tool.risk, operation=tool_name,
             request_id=request_id,
         )
 
         # 4. Enforce approval requirements.
-
         if decision.status == PermissionStatus.ALLOWED:
             if approval_grant is not None:
                 self.approval_manager.discard(approval_grant)
-            pass
 
         elif decision.status in (
             PermissionStatus.REQUIRES_APPROVAL,
-            PermissionStatus.REQUIRES_STRONG_CONFIRMATION
+            PermissionStatus.REQUIRES_STRONG_CONFIRMATION,
         ):
-
             if approval_grant is None:
-                record_security_event("authorization_denied", operation=tool_name,
-                                      decision="denied", reason_code="approval_required",
-                                      source="action_engine",
-                                      policy_mode=self.permission_manager.policy.mode.value)
-                return ActionResult(
-                    False,
-                    decision.message
+                record_security_event(
+                    "authorization_denied", operation=tool_name,
+                    decision="denied", reason_code="approval_required",
+                    source="action_engine",
+                    policy_mode=self.permission_manager.policy.mode.value,
+                )
+                return ActionResult.err(
+                    ExecutionStatus.NOT_AUTHORIZED,
+                    decision.message,
                 )
 
             approved = self.approval_manager.validate_and_consume(
@@ -266,58 +255,59 @@ class ActionEngine:
             )
 
             if not approved:
-                record_security_event("authorization_denied", operation=tool_name,
-                                      decision="denied", reason_code="invalid_or_expired_grant",
-                                      source="action_engine",
-                                      policy_mode=self.permission_manager.policy.mode.value)
-                return ActionResult(
-                    False,
-                    "Approval is invalid, expired, or already used."
+                record_security_event(
+                    "authorization_denied", operation=tool_name,
+                    decision="denied", reason_code="invalid_or_expired_grant",
+                    source="action_engine",
+                    policy_mode=self.permission_manager.policy.mode.value,
+                )
+                return ActionResult.err(
+                    ExecutionStatus.INVALID_GRANT,
+                    "Approval is invalid, expired, or already used.",
                 )
 
         else:
-            record_security_event("authorization_denied", operation=tool_name,
-                                  decision="denied", reason_code="unknown_policy_decision",
-                                  source="action_engine",
-                                  policy_mode=self.permission_manager.policy.mode.value)
-
-            return ActionResult(
-                False,
-                "Unknown permission decision. Action blocked."
+            record_security_event(
+                "authorization_denied", operation=tool_name,
+                decision="denied", reason_code="unknown_policy_decision",
+                source="action_engine",
+                policy_mode=self.permission_manager.policy.mode.value,
+            )
+            return ActionResult.err(
+                ExecutionStatus.UNKNOWN_POLICY,
+                "Unknown permission decision. Action blocked.",
             )
 
         # 5. Execute registered handler.
-
         try:
-
-            record_security_event("action_execution_started", operation=tool_name,
-                                  request_id=approval_grant.request_id if approval_grant else None,
-                                  grant_id=approval_grant.grant_id if approval_grant else None,
-                                  decision="started", source="action_engine",
-                                  policy_mode=self.permission_manager.policy.mode.value,
-                                  policy_version=POLICY_VERSION)
-            result = tool.handler(**arguments)
-            record_security_event("action_executed", operation=tool_name,
-                                  request_id=approval_grant.request_id if approval_grant else None,
-                                  grant_id=approval_grant.grant_id if approval_grant else None,
-                                  decision="success", source="action_engine",
-                                  policy_mode=self.permission_manager.policy.mode.value)
-
-            return ActionResult(
-                True,
-                "Action executed successfully.",
-                result
+            record_security_event(
+                "action_execution_started", operation=tool_name,
+                request_id=approval_grant.request_id if approval_grant else None,
+                grant_id=approval_grant.grant_id if approval_grant else None,
+                decision="started", source="action_engine",
+                policy_mode=self.permission_manager.policy.mode.value,
+                policy_version=POLICY_VERSION,
             )
+            result_data = tool.handler(**arguments)
+            record_security_event(
+                "action_executed", operation=tool_name,
+                request_id=approval_grant.request_id if approval_grant else None,
+                grant_id=approval_grant.grant_id if approval_grant else None,
+                decision="success", source="action_engine",
+                policy_mode=self.permission_manager.policy.mode.value,
+            )
+            return ActionResult.ok(result_data)
 
-        except Exception:
-            record_security_event("action_failed", operation=tool_name,
-                                  request_id=approval_grant.request_id if approval_grant else None,
-                                  grant_id=approval_grant.grant_id if approval_grant else None,
-                                  decision="failed", reason_code="handler_exception",
-                                  source="action_engine",
-                                  policy_mode=self.permission_manager.policy.mode.value)
-
-            return ActionResult(
-                False,
-                "Tool execution failed."
+        except Exception as exc:
+            record_security_event(
+                "action_failed", operation=tool_name,
+                request_id=approval_grant.request_id if approval_grant else None,
+                grant_id=approval_grant.grant_id if approval_grant else None,
+                decision="failed", reason_code="handler_exception",
+                source="action_engine",
+                policy_mode=self.permission_manager.policy.mode.value,
+            )
+            return ActionResult.err(
+                ExecutionStatus.FAILED,
+                f"Tool execution failed: {type(exc).__name__}: {exc}",
             )
