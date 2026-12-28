@@ -213,12 +213,40 @@ class ActionEngine:
         tool_name: str,
         arguments: dict,
         approval_grant: "ApprovalGrant | None" = None,
+        *,
+        request_id: str | None = None,
     ) -> ActionResult:
 
         valid_grant_obj = approval_grant if isinstance(approval_grant, ApprovalGrant) else None
-        request_id = valid_grant_obj.request_id if valid_grant_obj else uuid4().hex
         grant_id = valid_grant_obj.grant_id if valid_grant_obj else None
         policy_mode = self.permission_manager.policy.mode.value
+        supplied_request_id = request_id if isinstance(request_id, str) and request_id else None
+
+        # Reject mismatched request_id when paired with a grant.
+        if (
+            valid_grant_obj is not None
+            and supplied_request_id is not None
+            and supplied_request_id != valid_grant_obj.request_id
+        ):
+            try:
+                record_security_event(
+                    "authorization_denied", operation=tool_name,
+                    request_id=valid_grant_obj.request_id,
+                    grant_id=grant_id,
+                    decision="denied", reason_code="request_id_mismatch",
+                    source="action_engine",
+                    policy_mode=policy_mode,
+                    policy_version=POLICY_VERSION,
+                )
+            except Exception:
+                pass
+            return ActionResult.err(
+                ExecutionStatus.INVALID_GRANT,
+                "Approval grant request ID does not match execution request.",
+                request_id=valid_grant_obj.request_id,
+            )
+
+        request_id = valid_grant_obj.request_id if valid_grant_obj else (supplied_request_id or uuid4().hex)
 
         try:
             record_security_event(
@@ -233,6 +261,7 @@ class ActionEngine:
             return ActionResult.err(
                 ExecutionStatus.FAILED,
                 "Mandatory security audit failed; action blocked.",
+                request_id=request_id,
             )
 
         # 1. Check tool registration.
@@ -249,6 +278,7 @@ class ActionEngine:
             return ActionResult.err(
                 ExecutionStatus.TOOL_NOT_FOUND,
                 "Tool is not registered.",
+                request_id=request_id,
             )
 
         # 2. Validate arguments.
@@ -262,7 +292,7 @@ class ActionEngine:
                 policy_mode=policy_mode,
                 policy_version=POLICY_VERSION,
             )
-            return ActionResult.err(ExecutionStatus.INVALID_ARGS, message)
+            return ActionResult.err(ExecutionStatus.INVALID_ARGS, message, request_id=request_id)
 
         # 3. Evaluate permissions (re-evaluated immediately before execution; fail closed).
         try:
@@ -283,6 +313,7 @@ class ActionEngine:
             return ActionResult.err(
                 ExecutionStatus.UNKNOWN_POLICY,
                 "Permission evaluation failed. Action blocked.",
+                request_id=request_id,
             )
 
         # 4. Enforce approval requirements.
@@ -306,6 +337,7 @@ class ActionEngine:
                 return ActionResult.err(
                     ExecutionStatus.NOT_AUTHORIZED,
                     decision.message,
+                    request_id=request_id,
                 )
 
             approved = (
@@ -333,6 +365,7 @@ class ActionEngine:
                 return ActionResult.err(
                     ExecutionStatus.INVALID_GRANT,
                     "Approval is invalid, expired, or already used.",
+                    request_id=request_id,
                 )
 
         else:
@@ -348,6 +381,7 @@ class ActionEngine:
             return ActionResult.err(
                 ExecutionStatus.UNKNOWN_POLICY,
                 "Unknown permission decision. Action blocked.",
+                request_id=request_id,
             )
 
         # 5. Mandatory pre-execution audit event (blocks execution if audit fails).
@@ -364,6 +398,7 @@ class ActionEngine:
             return ActionResult.err(
                 ExecutionStatus.FAILED,
                 "Mandatory security audit failed; action blocked.",
+                request_id=request_id,
             )
 
         # 6. Execute registered handler (sanitize handler error messages).

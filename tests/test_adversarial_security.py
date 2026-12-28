@@ -355,6 +355,40 @@ class AdversarialActionEngineTests(unittest.TestCase):
         self.assertEqual(ok_report.outcome, OutcomeStatus.SUCCESS)
         self.assertGreaterEqual(max_active, 2)
 
+    def test_safe_subtask_shares_single_request_id_with_audit_and_persistence(self):
+        store = TaskStore(
+            self.root / "req-id.db",
+            require_encryption=False,
+            allow_plaintext=True,
+        )
+        coord = TaskCoordinator(self.engine, self.permissions, ResultVerifier(), store)
+        task = StructuredTask(
+            task_id="req-corr-1",
+            original_objective="Safe correlation",
+            normalized_objective="Safe correlation",
+            request_kind="single_action",
+            subtasks=(Subtask("s1", "Safe op", "safe_op", {"value": "ok"}, idempotent=True),),
+        )
+        report = coord.execute_task(task)
+        self.assertEqual(report.outcome, OutcomeStatus.SUCCESS)
+        sub_req_id = report.records[0]["request_id"]
+        self.assertIsNotNone(sub_req_id)
+        self.assertEqual(store.get_task("req-corr-1").get_subtask("s1").request_id, sub_req_id)
+
+        events = [json.loads(line) for line in self.audit_path.read_text(encoding="utf-8").splitlines()]
+        subtask_events = [e for e in events if e["operation"] == "safe_op"]
+        self.assertGreaterEqual(len(subtask_events), 4)
+        self.assertEqual({e["request_id"] for e in subtask_events}, {sub_req_id})
+
+    def test_mismatched_grant_and_request_id_rejected(self):
+        with patch.object(confirm, "ask", None), patch("builtins.input", return_value="yes"):
+            grant = self.engine.request_approval("mod_op", {"target": "x"}, request_id="req-a")
+        res = self.engine.execute("mod_op", {"target": "x"}, approval_grant=grant, request_id="req-b")
+        self.assertFalse(res.success)
+        self.assertEqual(res.status, ExecutionStatus.INVALID_GRANT)
+        self.assertEqual(res.request_id, "req-a")
+        self.assertEqual(self.calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

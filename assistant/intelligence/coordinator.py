@@ -123,9 +123,13 @@ class TaskCoordinator:
         tool = self.action_engine.registry.get(subtask.tool_name)
         if tool is None or tool.permission_level != PermissionLevel.SAFE:
             return _ParallelEligibility(False, reason="not_safe_or_missing")
+        with self._state_lock:
+            subtask.request_id = subtask.request_id or uuid4().hex
+            req_id = subtask.request_id
         try:
             decision = self.permission_manager.evaluate(
-                tool.permission_level, tool.risk, operation=subtask.tool_name
+                tool.permission_level, tool.risk,
+                operation=subtask.tool_name, request_id=req_id,
             )
         except Exception:
             return _ParallelEligibility(
@@ -217,9 +221,15 @@ class TaskCoordinator:
             self._persist(task)
             try:
                 result: ActionResult = self.action_engine.execute(
-                    subtask.tool_name, resolved_args, approval_grant=grant
+                    subtask.tool_name,
+                    resolved_args,
+                    approval_grant=grant,
+                    request_id=subtask.request_id,
                 )
                 grant = None  # Never reuse a grant across retry attempts.
+                if result.request_id:
+                    with self._state_lock:
+                        subtask.request_id = result.request_id
             except KeyboardInterrupt:
                 subtask.status = "unknown" if not subtask.idempotent else "pending"
                 subtask.failure_kind = FailureKind.INTERRUPTED.value
