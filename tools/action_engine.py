@@ -139,10 +139,13 @@ class ActionEngine:
         if not valid:
             return None
         request_id = request_id or uuid4().hex
-        decision = self.permission_manager.evaluate(
-            tool.permission_level, tool.risk, operation=tool_name,
-            request_id=request_id,
-        )
+        try:
+            decision = self.permission_manager.evaluate(
+                tool.permission_level, tool.risk, operation=tool_name,
+                request_id=request_id,
+            )
+        except Exception:
+            return None
         if decision.status == PermissionStatus.ALLOWED:
             return None
         if decision.status not in (
@@ -181,19 +184,25 @@ class ActionEngine:
         approval_grant: "ApprovalGrant | None" = None,
     ) -> ActionResult:
 
-        request_id = (
-            approval_grant.request_id
-            if isinstance(approval_grant, ApprovalGrant)
-            else uuid4().hex
-        )
+        valid_grant_obj = approval_grant if isinstance(approval_grant, ApprovalGrant) else None
+        request_id = valid_grant_obj.request_id if valid_grant_obj else uuid4().hex
+        grant_id = valid_grant_obj.grant_id if valid_grant_obj else None
+        policy_mode = self.permission_manager.policy.mode.value
 
-        record_security_event(
-            "action_requested", operation=tool_name,
-            request_id=request_id,
-            grant_id=approval_grant.grant_id if approval_grant else None,
-            source="action_engine",
-            policy_mode=self.permission_manager.policy.mode.value,
-        )
+        try:
+            record_security_event(
+                "action_requested", operation=tool_name,
+                request_id=request_id,
+                grant_id=grant_id,
+                source="action_engine",
+                policy_mode=policy_mode,
+                policy_version=POLICY_VERSION,
+            )
+        except Exception:
+            return ActionResult.err(
+                ExecutionStatus.FAILED,
+                "Mandatory security audit failed; action blocked.",
+            )
 
         # 1. Check tool registration.
         tool = self.registry.get(tool_name)
@@ -203,7 +212,8 @@ class ActionEngine:
                 request_id=request_id,
                 decision="denied", reason_code="tool_not_registered",
                 source="action_engine",
-                policy_mode=self.permission_manager.policy.mode.value,
+                policy_mode=policy_mode,
+                policy_version=POLICY_VERSION,
             )
             return ActionResult.err(
                 ExecutionStatus.TOOL_NOT_FOUND,
@@ -218,20 +228,36 @@ class ActionEngine:
                 request_id=request_id,
                 decision="denied", reason_code="invalid_arguments",
                 source="action_engine",
-                policy_mode=self.permission_manager.policy.mode.value,
+                policy_mode=policy_mode,
+                policy_version=POLICY_VERSION,
             )
             return ActionResult.err(ExecutionStatus.INVALID_ARGS, message)
 
-        # 3. Evaluate permissions (re-evaluated immediately before execution).
-        decision = self.permission_manager.evaluate(
-            tool.permission_level, tool.risk, operation=tool_name,
-            request_id=request_id,
-        )
+        # 3. Evaluate permissions (re-evaluated immediately before execution; fail closed).
+        try:
+            decision = self.permission_manager.evaluate(
+                tool.permission_level, tool.risk, operation=tool_name,
+                request_id=request_id,
+            )
+        except Exception:
+            record_security_event(
+                "authorization_denied", operation=tool_name,
+                request_id=request_id,
+                grant_id=grant_id,
+                decision="denied", reason_code="policy_evaluation_error",
+                source="action_engine",
+                policy_mode=policy_mode,
+                policy_version=POLICY_VERSION,
+            )
+            return ActionResult.err(
+                ExecutionStatus.UNKNOWN_POLICY,
+                "Permission evaluation failed. Action blocked.",
+            )
 
         # 4. Enforce approval requirements.
         if decision.status == PermissionStatus.ALLOWED:
-            if approval_grant is not None:
-                self.approval_manager.discard(approval_grant)
+            if valid_grant_obj is not None:
+                self.approval_manager.discard(valid_grant_obj)
 
         elif decision.status in (
             PermissionStatus.REQUIRES_APPROVAL,
@@ -243,30 +269,35 @@ class ActionEngine:
                     request_id=request_id,
                     decision="denied", reason_code="approval_required",
                     source="action_engine",
-                    policy_mode=self.permission_manager.policy.mode.value,
+                    policy_mode=policy_mode,
+                    policy_version=POLICY_VERSION,
                 )
                 return ActionResult.err(
                     ExecutionStatus.NOT_AUTHORIZED,
                     decision.message,
                 )
 
-            approved = self.approval_manager.validate_and_consume(
-                approval_grant,
-                tool_name,
-                arguments,
-                self._approval_level(tool.permission_level, decision.status),
-                policy_mode=self.permission_manager.policy.mode.value,
-                policy_version=POLICY_VERSION,
+            approved = (
+                valid_grant_obj is not None
+                and self.approval_manager.validate_and_consume(
+                    valid_grant_obj,
+                    tool_name,
+                    arguments,
+                    self._approval_level(tool.permission_level, decision.status),
+                    policy_mode=policy_mode,
+                    policy_version=POLICY_VERSION,
+                )
             )
 
             if not approved:
                 record_security_event(
                     "authorization_denied", operation=tool_name,
                     request_id=request_id,
-                    grant_id=approval_grant.grant_id,
+                    grant_id=grant_id,
                     decision="denied", reason_code="invalid_or_expired_grant",
                     source="action_engine",
-                    policy_mode=self.permission_manager.policy.mode.value,
+                    policy_mode=policy_mode,
+                    policy_version=POLICY_VERSION,
                 )
                 return ActionResult.err(
                     ExecutionStatus.INVALID_GRANT,
@@ -277,45 +308,67 @@ class ActionEngine:
             record_security_event(
                 "authorization_denied", operation=tool_name,
                 request_id=request_id,
+                grant_id=grant_id,
                 decision="denied", reason_code="unknown_policy_decision",
                 source="action_engine",
-                policy_mode=self.permission_manager.policy.mode.value,
+                policy_mode=policy_mode,
+                policy_version=POLICY_VERSION,
             )
             return ActionResult.err(
                 ExecutionStatus.UNKNOWN_POLICY,
                 "Unknown permission decision. Action blocked.",
             )
 
-        # 5. Execute registered handler.
+        # 5. Mandatory pre-execution audit event (blocks execution if audit fails).
         try:
             record_security_event(
                 "action_execution_started", operation=tool_name,
                 request_id=request_id,
-                grant_id=approval_grant.grant_id if approval_grant else None,
+                grant_id=grant_id,
                 decision="started", source="action_engine",
-                policy_mode=self.permission_manager.policy.mode.value,
+                policy_mode=policy_mode,
                 policy_version=POLICY_VERSION,
             )
+        except Exception:
+            return ActionResult.err(
+                ExecutionStatus.FAILED,
+                "Mandatory security audit failed; action blocked.",
+            )
+
+        # 6. Execute registered handler (sanitize handler error messages).
+        try:
             result_data = tool.handler(**arguments)
+        except Exception as exc:
+            try:
+                record_security_event(
+                    "action_failed", operation=tool_name,
+                    request_id=request_id,
+                    grant_id=grant_id,
+                    decision="failed", reason_code="handler_exception",
+                    source="action_engine",
+                    policy_mode=policy_mode,
+                    policy_version=POLICY_VERSION,
+                )
+            except Exception:
+                pass
+            return ActionResult.err(
+                ExecutionStatus.FAILED,
+                f"Tool execution failed ({type(exc).__name__}).",
+            )
+
+        # 7. Mandatory post-execution audit event (do not falsely claim handler never ran).
+        try:
             record_security_event(
                 "action_executed", operation=tool_name,
                 request_id=request_id,
-                grant_id=approval_grant.grant_id if approval_grant else None,
+                grant_id=grant_id,
                 decision="success", source="action_engine",
-                policy_mode=self.permission_manager.policy.mode.value,
+                policy_mode=policy_mode,
+                policy_version=POLICY_VERSION,
             )
-            return ActionResult.ok(result_data)
-
-        except Exception as exc:
-            record_security_event(
-                "action_failed", operation=tool_name,
-                request_id=request_id,
-                grant_id=approval_grant.grant_id if approval_grant else None,
-                decision="failed", reason_code="handler_exception",
-                source="action_engine",
-                policy_mode=self.permission_manager.policy.mode.value,
-            )
+        except Exception:
             return ActionResult.err(
                 ExecutionStatus.FAILED,
-                f"Tool execution failed: {type(exc).__name__}: {exc}",
+                "Action executed, but mandatory security audit recording failed.",
             )
+        return ActionResult.ok(result_data)

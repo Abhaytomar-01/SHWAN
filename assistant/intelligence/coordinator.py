@@ -148,11 +148,27 @@ class TaskCoordinator:
                 "request_id": subtask.request_id,
             }, False
 
-        # Core-owned policy check. The planner never mints grants.
-        decision = self.permission_manager.evaluate(
-            tool.permission_level, tool.risk,
-            operation=subtask.tool_name, request_id=subtask.request_id,
-        )
+        # Core-owned policy check (fail closed). The planner never mints grants.
+        try:
+            decision = self.permission_manager.evaluate(
+                tool.permission_level, tool.risk,
+                operation=subtask.tool_name, request_id=subtask.request_id,
+            )
+        except Exception:
+            subtask.status = "failed"
+            subtask.failure_kind = FailureKind.AUTHORIZATION.value
+            subtask.failure_message = "Permission evaluation failed. Action blocked."
+            subtask.verification_status = OutcomeStatus.FAILED.value
+            self._persist(task)
+            return {
+                "subtask_id": subtask.subtask_id,
+                "tool": subtask.tool_name,
+                "status": ExecutionStatus.UNKNOWN_POLICY.value,
+                "verification_status": OutcomeStatus.FAILED.value,
+                "failure_kind": FailureKind.AUTHORIZATION.value,
+                "message": subtask.failure_message,
+                "request_id": subtask.request_id,
+            }, True
         grant = None
         if decision.status != PermissionStatus.ALLOWED:
             grant = self.action_engine.request_approval(
