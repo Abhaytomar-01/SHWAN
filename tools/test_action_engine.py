@@ -16,7 +16,7 @@ def add_numbers(a, b):
     return a + b
 
 
-def test_handler():
+def sample_handler():
     return "Action completed"
 
 
@@ -73,7 +73,7 @@ class TestActionEngine(unittest.TestCase):
                 "required": [],
                 "properties": {}
             },
-            handler=test_handler,
+            handler=sample_handler,
             permission_level=PermissionLevel.RESTRICTED
         ))
 
@@ -85,7 +85,7 @@ class TestActionEngine(unittest.TestCase):
                 "required": [],
                 "properties": {}
             },
-            handler=test_handler,
+            handler=sample_handler,
             permission_level=PermissionLevel.SENSITIVE
         ))
 
