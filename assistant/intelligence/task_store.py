@@ -14,6 +14,7 @@ import threading
 from typing import Any, Callable
 
 from security.audit import record_security_event
+from security.sqlite_guard import open_writable_sqlite, verify_directory_trust
 from .schemas import StructuredTask, Subtask
 
 
@@ -70,18 +71,19 @@ class TaskStore:
         parent = self.path.parent
         if parent.is_symlink():
             raise RuntimeError("TaskStore parent directory must not be a symlink.")
+        if parent.exists():
+            verify_directory_trust(parent, label="TaskStore")
         parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.path == DEFAULT_TASK_STATE_PATH:
             os.chmod(parent, 0o700)
-        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-        descriptor = os.open(self.path, flags, 0o600)
-        try:
-            os.fchmod(descriptor, 0o600)
-        finally:
-            os.close(descriptor)
-        connection = sqlite3.connect(self.path)
+        connection = open_writable_sqlite(
+            self.path,
+            allow_create=True,
+            enforce_mode=0o600,
+            label="TaskStore",
+            sqlite_connect=sqlite3.connect,
+        )
         connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
         return connection
 
     def _init_schema(self) -> None:

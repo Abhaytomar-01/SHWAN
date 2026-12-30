@@ -3,13 +3,18 @@ import sqlite3
 import json
 import keyring
 import os
-import stat
 import threading
+from uuid import uuid4
 
 from pathlib import Path
 from cryptography.fernet import Fernet, InvalidToken
 from memory.authorization import consume_memory_write_grant
 from security.audit import record_security_event
+from security.sqlite_guard import (
+    open_readonly_sqlite,
+    open_writable_sqlite,
+    verify_safe_db_path,
+)
 
 
 # ==========================================
@@ -24,6 +29,7 @@ KEYCHAIN_ACCOUNT = "memory-encryption-key"
 MAX_ENCRYPTION_LAYERS = 20
 
 _cipher = None
+_digest_key_bytes = None
 _cipher_lock = threading.RLock()
 
 # Sentinel distinguishing an omitted optional update field from an explicit None.
@@ -36,7 +42,7 @@ UNSET = object()
 
 def get_cipher():
 
-    global _cipher
+    global _cipher, _digest_key_bytes
 
     if _cipher is not None:
         return _cipher
@@ -56,8 +62,24 @@ def get_cipher():
                 "No replacement key will be generated automatically."
             )
 
-        _cipher = Fernet(key.encode("utf-8"))
+        key_bytes = key.encode("utf-8")
+        _cipher = Fernet(key_bytes)
+        _digest_key_bytes = key_bytes
         return _cipher
+
+
+def get_hmac_key():
+    """Return the Keychain-backed key material used for HMAC-SHA256 digests."""
+    global _digest_key_bytes
+
+    if _digest_key_bytes is None:
+        get_cipher()
+    if _digest_key_bytes is None:
+        raise RuntimeError(
+            "SHWAN digest key material is unavailable. "
+            "No unkeyed or plaintext fallback is permitted."
+        )
+    return _digest_key_bytes
 
 
 def _decrypt_all_layers(value):
@@ -166,73 +188,18 @@ def is_valid_embedding(embedding_data):
 # DATABASE CONNECTION
 # ==========================================
 
-class _DescriptorReadOnlyConnection(sqlite3.Connection):
-    """sqlite3.Connection bound to an already-verified read-only file descriptor.
-
-    SQLite opens ``file:/dev/fd/<fd>?mode=ro`` so replacing the filesystem path
-    after verification cannot redirect reads to a different inode. The verified
-    descriptor stays open for the connection lifetime and is released on close
-    (with a finalizer fallback to avoid descriptor leaks).
-    """
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._verified_fd = None
-        self._fd_lock = threading.Lock()
-
-    def _attach_verified_fd(self, fd: int) -> None:
-        self._verified_fd = fd
-
-    def _release_verified_fd(self) -> None:
-        with self._fd_lock:
-            fd = self._verified_fd
-            self._verified_fd = None
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-
-    def close(self) -> None:
-        try:
-            super().close()
-        finally:
-            self._release_verified_fd()
-
-    def __del__(self):
-        self._release_verified_fd()
-
-
 def _verify_safe_db_path(db_path: Path, *, allow_create: bool = False) -> Path:
-    parent = db_path.parent
-    if parent.is_symlink():
-        raise RuntimeError("Memory database parent directory must not be a symlink.")
-    if db_path.is_symlink():
-        raise RuntimeError("Memory database path must not be a symlink.")
-    if not allow_create and not db_path.exists():
-        raise FileNotFoundError(db_path)
-    return db_path
+    return verify_safe_db_path(db_path, allow_create=allow_create, label="Memory database")
 
 
-def connect_db_readonly(db_path: str | Path) -> _DescriptorReadOnlyConnection:
+def connect_db_readonly(db_path: str | Path):
     """Open ``db_path`` read-only via a verified file descriptor (/dev/fd)."""
-    path = _verify_safe_db_path(Path(db_path), allow_create=False)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(path, flags)
-    try:
-        file_stat = os.fstat(descriptor)
-        if not stat.S_ISREG(file_stat.st_mode):
-            raise RuntimeError("Memory database path is not a regular file.")
-        connection = sqlite3.connect(
-            f"file:/dev/fd/{descriptor}?mode=ro",
-            uri=True,
-            factory=_DescriptorReadOnlyConnection,
-        )
-    except Exception:
-        os.close(descriptor)
-        raise
-    connection._attach_verified_fd(descriptor)
-    return connection
+    return open_readonly_sqlite(
+        db_path,
+        label="Memory database",
+        os_open=os.open,
+        sqlite_connect=sqlite3.connect,
+    )
 
 
 def connect_db():
@@ -243,40 +210,25 @@ def connect_db():
 def _connect_db():
     """Internal writable connection; write APIs validate grants before using it.
 
-    Note: macOS /dev/fd does not support writable SQLite journal/sidecar files,
-    so writable opens enforce non-symlink parent/target, O_NOFOLLOW, regular-file
-    checks, 0o600 permissions, and immediate post-open inode verification.
+    Enforces trusted non-symlink parent directory, non-symlink target and
+    sidecars, O_NOFOLLOW, regular-file & single-link checks, owner check,
+    0o600 permissions, and immediate post-open inode verification.
+    See ``security/sqlite_guard.py`` for the honest macOS TOCTOU threat model.
     """
-    db_path = _verify_safe_db_path(Path(DATABASE_PATH), allow_create=True)
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(db_path, flags, 0o600)
-    try:
-        file_stat = os.fstat(descriptor)
-        if not stat.S_ISREG(file_stat.st_mode):
-            raise RuntimeError("Memory database path is not a regular file.")
-        os.fchmod(descriptor, 0o600)
-        expected_inode = (file_stat.st_dev, file_stat.st_ino)
-    finally:
-        os.close(descriptor)
-    connection = sqlite3.connect(db_path)
-    try:
-        after_stat = os.lstat(db_path)
-        if (
-            stat.S_ISLNK(after_stat.st_mode)
-            or not stat.S_ISREG(after_stat.st_mode)
-            or (after_stat.st_dev, after_stat.st_ino) != expected_inode
-        ):
-            raise RuntimeError("Memory database path was replaced during open.")
-    except Exception:
-        connection.close()
-        raise
-    return connection
+    return open_writable_sqlite(
+        DATABASE_PATH,
+        allow_create=True,
+        enforce_mode=0o600,
+        label="Memory database",
+        os_open=os.open,
+        sqlite_connect=sqlite3.connect,
+    )
 
 
-def _require_write_authorization(authorization, operation, request):
-    resource_id = request.get("memory_id")
+def _require_write_authorization(authorization, operation, request, *, resource_id=UNSET):
+    effective_resource = request.get("memory_id") if resource_id is UNSET else resource_id
     if not consume_memory_write_grant(authorization, operation, request,
-                                     resource_id=resource_id):
+                                     resource_id=effective_resource):
         record_security_event("authorization_denied", operation=operation,
                               decision="denied", reason_code="missing_or_invalid_grant",
                               source="memory_database")
@@ -469,6 +421,18 @@ def _fetch_memory_snapshot(cursor, memory_id):
 # MEMORY STORAGE
 # ==========================================
 
+def _table_columns(connection, table_name):
+    return {row[1] for row in connection.execute(f"PRAGMA table_info({table_name})")}
+
+
+def _table_exists(connection, table_name):
+    row = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
 def save_memory(
     category,
     content,
@@ -480,13 +444,56 @@ def save_memory(
     value=None,
     source=None,
     *,
+    confidence=UNSET,
+    valid_from=UNSET,
+    valid_until=UNSET,
+    sensitivity=UNSET,
+    embedding_model=UNSET,
+    embedding_dim=UNSET,
+    project_id=UNSET,
+    tags=UNSET,
     authorization=None
 ):
 
     request = dict(category=category, content=content, embedding=embedding,
                    memory_type=memory_type, subject=subject, status=status,
                    attribute=attribute, value=value, source=source)
+    v3_optional = {
+        "confidence": confidence,
+        "valid_from": valid_from,
+        "valid_until": valid_until,
+        "sensitivity": sensitivity,
+        "embedding_model": embedding_model,
+        "embedding_dim": embedding_dim,
+        "project_id": project_id,
+        "tags": tags,
+    }
+    for key, val in v3_optional.items():
+        if val is not UNSET:
+            request[key] = val
     _require_write_authorization(authorization, "save_memory", request)
+
+    from memory.v2.schema_v3 import (
+        utc_now_iso, validate_confidence, validate_iso_timestamp, validate_sensitivity,
+    )
+    if confidence is not UNSET:
+        confidence = validate_confidence(confidence)
+    if valid_from is not UNSET:
+        valid_from = validate_iso_timestamp(valid_from, field_name="valid_from")
+    if valid_until is not UNSET:
+        valid_until = validate_iso_timestamp(valid_until, field_name="valid_until")
+    if sensitivity is not UNSET:
+        sensitivity = validate_sensitivity(sensitivity)
+    if embedding_dim is UNSET and isinstance(embedding, list) and embedding:
+        inferred_dim = len(embedding)
+    else:
+        inferred_dim = None if embedding_dim is UNSET else int(embedding_dim) if embedding_dim is not None else None
+    if tags is not UNSET and tags is not None:
+        if not isinstance(tags, (list, tuple)) or not all(isinstance(t, str) for t in tags):
+            raise ValueError("tags must be a sequence of strings.")
+        tags_encoded = encrypt_value(json.dumps(list(tags)))
+    else:
+        tags_encoded = None
 
     connection = _connect_db()
 
@@ -515,21 +522,11 @@ def save_memory(
         encrypted_subject = encrypt_value(subject)
         encrypted_status = encrypt_value(status)
 
-        cursor.execute("""
-            INSERT INTO memories (
-                category,
-                content,
-                embedding,
-                memory_type,
-                subject,
-                status,
-                attribute,
-                value,
-                source,
-                request_id
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
+        cols = [
+            "category", "content", "embedding", "memory_type",
+            "subject", "status", "attribute", "value", "source", "request_id",
+        ]
+        vals = [
             encrypted_category,
             encrypted_content,
             encrypted_embedding,
@@ -539,8 +536,49 @@ def save_memory(
             encrypt_value(attribute),
             encrypt_value(value),
             encrypt_value(source),
-            authorization.request_id
-        ))
+            authorization.request_id,
+        ]
+
+        existing_cols = _table_columns(connection, "memories")
+        if "updated_at" in existing_cols:
+            now_iso = utc_now_iso()
+            cols.append("updated_at")
+            vals.append(now_iso)
+            if "valid_from" in existing_cols:
+                cols.append("valid_from")
+                vals.append(now_iso if valid_from is UNSET else valid_from)
+            if "valid_until" in existing_cols and valid_until is not UNSET:
+                cols.append("valid_until")
+                vals.append(valid_until)
+            if "confidence" in existing_cols and confidence is not UNSET:
+                cols.append("confidence")
+                vals.append(confidence)
+            if "sensitivity" in existing_cols:
+                cols.append("sensitivity")
+                vals.append("normal" if sensitivity is UNSET else sensitivity)
+            if "embedding_model" in existing_cols and embedding_model is not UNSET:
+                cols.append("embedding_model")
+                vals.append(embedding_model)
+            if "embedding_dim" in existing_cols and inferred_dim is not None:
+                cols.append("embedding_dim")
+                vals.append(inferred_dim)
+            if "project_id" in existing_cols and project_id is not UNSET:
+                if project_id is not None and _table_exists(connection, "projects"):
+                    if not cursor.execute(
+                        "SELECT 1 FROM projects WHERE project_id = ?", (project_id,)
+                    ).fetchone():
+                        raise LookupError(f"Referenced project_id does not exist: {project_id}")
+                cols.append("project_id")
+                vals.append(project_id)
+            if "tags" in existing_cols and tags is not UNSET:
+                cols.append("tags")
+                vals.append(tags_encoded)
+
+        placeholders = ", ".join("?" for _ in cols)
+        cursor.execute(
+            f"INSERT INTO memories ({', '.join(cols)}) VALUES ({placeholders})",
+            tuple(vals),
+        )
 
         result_id = cursor.lastrowid
         _record_receipt(connection, authorization, "save_memory", result_id)
@@ -663,23 +701,36 @@ def get_structured_memories():
     try:
 
         cursor = connection.cursor()
+        cols = _table_columns(connection, "memories")
+        has_v3 = "updated_at" in cols and "sensitivity" in cols
 
-        cursor.execute("""
-            SELECT
-                id,
-                category,
-                content,
-                created_at,
-                embedding,
-                memory_type,
-                subject,
-                status,
-                attribute,
-                value,
-                source
-            FROM memories
-            ORDER BY id
-        """)
+        if has_v3:
+            cursor.execute("""
+                SELECT
+                    id, category, content, created_at, embedding,
+                    memory_type, subject, status, attribute, value, source,
+                    updated_at, confidence, valid_from, valid_until,
+                    sensitivity, embedding_model, embedding_dim, project_id, tags
+                FROM memories
+                ORDER BY id
+            """)
+        else:
+            cursor.execute("""
+                SELECT
+                    id,
+                    category,
+                    content,
+                    created_at,
+                    embedding,
+                    memory_type,
+                    subject,
+                    status,
+                    attribute,
+                    value,
+                    source
+                FROM memories
+                ORDER BY id
+            """)
 
         records = cursor.fetchall()
 
@@ -690,36 +741,37 @@ def get_structured_memories():
     memories = []
 
     for record in records:
-
-        (
-            memory_id,
-            category,
-            content,
-            created_at,
-            embedding,
-            memory_type,
-            subject,
-            status,
-            attribute,
-            value,
-            source
-        ) = record
-
-        memories.append({
-
-            "id": memory_id,
-            "category": decrypt_value(category),
-            "content": decrypt_value(content),
-            "created_at": created_at,
-            "embedding": decrypt_value(embedding),
-            "memory_type": decrypt_value(memory_type),
-            "subject": decrypt_value(subject),
-            "status": decrypt_value(status),
-            "attribute": decrypt_value(attribute),
-            "value": decrypt_value(value),
-            "source": decrypt_value(source)
-
-        })
+        item = {
+            "id": record[0],
+            "category": decrypt_value(record[1]),
+            "content": decrypt_value(record[2]),
+            "created_at": record[3],
+            "embedding": decrypt_value(record[4]),
+            "memory_type": decrypt_value(record[5]),
+            "subject": decrypt_value(record[6]),
+            "status": decrypt_value(record[7]),
+            "attribute": decrypt_value(record[8]),
+            "value": decrypt_value(record[9]),
+            "source": decrypt_value(record[10]),
+        }
+        if has_v3:
+            raw_tags = decrypt_value(record[19])
+            try:
+                parsed_tags = json.loads(raw_tags) if raw_tags else []
+            except (TypeError, ValueError, json.JSONDecodeError):
+                parsed_tags = []
+            item.update({
+                "updated_at": record[11],
+                "confidence": record[12],
+                "valid_from": record[13],
+                "valid_until": record[14],
+                "sensitivity": record[15] or "normal",
+                "embedding_model": record[16],
+                "embedding_dim": record[17],
+                "project_id": record[18],
+                "tags": parsed_tags if isinstance(parsed_tags, list) else [],
+            })
+        memories.append(item)
 
     return memories
 
@@ -1112,8 +1164,61 @@ def get_memory_history(memory_id):
 # MEMORY DELETION
 # ==========================================
 
+def _delete_entity_links(cursor, tables, entity_type, entity_id):
+    if "memory_links" not in tables:
+        return
+    eid = str(entity_id)
+    cursor.execute(
+        "DELETE FROM memory_links "
+        "WHERE (source_type = ? AND source_id = ?) "
+        "   OR (target_type = ? AND target_id = ?)",
+        (entity_type, eid, entity_type, eid),
+    )
+
+
+def soft_delete_memory(memory_id, *, authorization=None):
+    """Mark a memory ``soft_deleted`` while preserving history and provenance."""
+    memory_id = int(memory_id)
+    request = {"memory_id": memory_id}
+    _require_write_authorization(authorization, "soft_delete_memory", request)
+    from memory.v2.schema_v3 import utc_now_iso
+
+    connection = _connect_db()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        replay, prior_flag = _prior_receipt(connection, authorization, "soft_delete_memory")
+        if replay:
+            connection.commit()
+            return bool(prior_flag)
+        cursor = connection.cursor()
+        old_values = _fetch_memory_snapshot(cursor, memory_id)
+        if old_values is None:
+            connection.rollback()
+            return False
+        new_values = dict(old_values, status=encrypt_value("soft_deleted"))
+        _append_memory_history(cursor, memory_id, old_values, new_values, authorization.request_id)
+        if "updated_at" in _table_columns(connection, "memories"):
+            cursor.execute(
+                "UPDATE memories SET status = ?, updated_at = ? WHERE id = ?",
+                (new_values["status"], utc_now_iso(), memory_id),
+            )
+        else:
+            cursor.execute(
+                "UPDATE memories SET status = ? WHERE id = ?",
+                (new_values["status"], memory_id),
+            )
+        _record_receipt(connection, authorization, "soft_delete_memory", 1)
+        _commit_authorized_write(connection, authorization, "soft_delete_memory", memory_id)
+        return True
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
 def purge_memory(memory_id, *, authorization=None):
-    """Permanently remove a memory, its history and any archived copy."""
+    """Permanently remove a memory, its history, links, and any archived copy."""
 
     _require_write_authorization(
         authorization, "purge_memory", {"memory_id": memory_id},
@@ -1133,6 +1238,7 @@ def purge_memory(memory_id, *, authorization=None):
         deleted = connection.execute("DELETE FROM memories WHERE id = ?",
                                      (memory_id,)).rowcount
         connection.execute("DELETE FROM memory_history WHERE memory_id = ?", (memory_id,))
+        _delete_entity_links(connection.cursor(), tables, "memory", memory_id)
         if "memory_archive" in tables:
             deleted += connection.execute(
                 "DELETE FROM memory_archive WHERE original_memory_id = ?", (memory_id,)
@@ -1162,15 +1268,17 @@ def purge_memories(memory_ids, *, authorization=None):
             return bool(prior_count)
         tables = {row[0] for row in connection.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table'")}
+        cursor = connection.cursor()
         total = 0
         for memory_id in memory_ids:
-            total += connection.execute("DELETE FROM memories WHERE id = ?",
-                                        (memory_id,)).rowcount
-            connection.execute("DELETE FROM memory_history WHERE memory_id = ?",
-                               (memory_id,))
+            total += cursor.execute("DELETE FROM memories WHERE id = ?",
+                                    (memory_id,)).rowcount
+            cursor.execute("DELETE FROM memory_history WHERE memory_id = ?",
+                           (memory_id,))
+            _delete_entity_links(cursor, tables, "memory", memory_id)
             if "memory_archive" in tables:
-                connection.execute("DELETE FROM memory_archive WHERE original_memory_id = ?",
-                                   (memory_id,))
+                cursor.execute("DELETE FROM memory_archive WHERE original_memory_id = ?",
+                               (memory_id,))
         _record_receipt(connection, authorization, "purge_memories", total)
         _commit_authorized_write(connection, authorization, "purge_memories", None)
         return total > 0
@@ -1216,4 +1324,687 @@ def delete_memory(memory_id, *, authorization=None):
 
     finally:
 
+        connection.close()
+
+
+# ==========================================
+# MEMORY 2.0: PROJECTS, EPISODES & LINKS
+# ==========================================
+
+def _ensure_v3_table(connection, table_name):
+    if not _table_exists(connection, table_name):
+        raise RuntimeError(
+            f"Schema v3 table '{table_name}' does not exist. Run migrate_to_v3() first."
+        )
+
+
+def _validate_entity_exists(cursor, tables, entity_type, entity_id):
+    if entity_type == "task_run":
+        if not str(entity_id).strip():
+            raise ValueError("task_run link target/source id cannot be empty.")
+        return
+    if entity_type == "memory":
+        if not cursor.execute("SELECT 1 FROM memories WHERE id = ?", (int(entity_id),)).fetchone():
+            raise LookupError(f"Referenced memory does not exist: {entity_id}")
+        return
+    if entity_type == "episode":
+        if "episodes" not in tables or not cursor.execute(
+            "SELECT 1 FROM episodes WHERE episode_id = ?", (str(entity_id),)
+        ).fetchone():
+            raise LookupError(f"Referenced episode does not exist: {entity_id}")
+        return
+    if entity_type == "project":
+        if "projects" not in tables or not cursor.execute(
+            "SELECT 1 FROM projects WHERE project_id = ?", (str(entity_id),)
+        ).fetchone():
+            raise LookupError(f"Referenced project does not exist: {entity_id}")
+        return
+    raise ValueError(f"Unsupported entity type: {entity_type!r}")
+
+
+def _record_receipt_text(connection, authorization, operation, result_text):
+    # memory_write_receipts.result_id is INTEGER; store row hash-safe numeric marker
+    # while keeping exact entity id in audit logs.
+    connection.execute(
+        "INSERT INTO memory_write_receipts (request_id, operation, result_id) "
+        "VALUES (?, ?, ?)",
+        (authorization.request_id, operation, 1 if result_text is not None else 0),
+    )
+
+
+def save_project(
+    name,
+    description=None,
+    *,
+    status="active",
+    metadata=None,
+    project_id=None,
+    authorization=None,
+):
+    from memory.v2.schema_v3 import PROJECT_STATUSES, keyed_digest, utc_now_iso
+
+    clean_name = (name or "").strip()
+    if not clean_name:
+        raise ValueError("Project name cannot be empty.")
+    status = (status or "active").strip().casefold()
+    if status not in PROJECT_STATUSES:
+        raise ValueError(f"Invalid project status: {status!r}")
+    meta = dict(metadata or {}) if metadata is not None else {}
+    request = {
+        "name": clean_name,
+        "description": description,
+        "status": status,
+        "metadata": meta,
+        "project_id": project_id,
+    }
+    _require_write_authorization(
+        authorization, "save_project", request, resource_id=project_id
+    )
+    pid = str(project_id or f"proj_{uuid4().hex[:12]}")
+    name_hash = keyed_digest("project_name", clean_name)
+    now = utc_now_iso()
+
+    connection = _connect_db()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        _ensure_v3_table(connection, "projects")
+        replay, _ = _prior_receipt(connection, authorization, "save_project")
+        if replay:
+            existing = connection.execute(
+                "SELECT project_id FROM projects WHERE request_id = ?",
+                (authorization.request_id,),
+            ).fetchone()
+            connection.commit()
+            return existing[0] if existing else pid
+        if connection.execute(
+            "SELECT 1 FROM projects WHERE name_hash = ?", (name_hash,)
+        ).fetchone():
+            raise ValueError(f"A project with name '{clean_name}' already exists.")
+        connection.execute(
+            """
+            INSERT INTO projects
+                (project_id, name, name_hash, description, status,
+                 created_at, updated_at, metadata, request_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                pid,
+                encrypt_value(clean_name),
+                name_hash,
+                encrypt_value(description),
+                status,
+                now,
+                now,
+                encrypt_value(json.dumps(meta, ensure_ascii=False, sort_keys=True)),
+                authorization.request_id,
+            ),
+        )
+        _record_receipt_text(connection, authorization, "save_project", pid)
+        _commit_authorized_write(connection, authorization, "save_project", pid)
+        return pid
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def get_projects(*, status=None):
+    connection = connect_db()
+    try:
+        if not _table_exists(connection, "projects"):
+            return []
+        if status is not None:
+            rows = connection.execute(
+                "SELECT project_id, name, description, status, created_at, updated_at, metadata, request_id "
+                "FROM projects WHERE status = ? ORDER BY created_at, project_id",
+                (status,),
+            ).fetchall()
+        else:
+            rows = connection.execute(
+                "SELECT project_id, name, description, status, created_at, updated_at, metadata, request_id "
+                "FROM projects ORDER BY created_at, project_id"
+            ).fetchall()
+    finally:
+        connection.close()
+
+    projects = []
+    for row in rows:
+        raw_meta = decrypt_value(row[6])
+        try:
+            meta = json.loads(raw_meta) if raw_meta else {}
+        except (TypeError, ValueError, json.JSONDecodeError):
+            meta = {}
+        projects.append({
+            "project_id": row[0],
+            "name": decrypt_value(row[1]),
+            "description": decrypt_value(row[2]),
+            "status": row[3],
+            "created_at": row[4],
+            "updated_at": row[5],
+            "metadata": meta if isinstance(meta, dict) else {},
+            "request_id": row[7],
+        })
+    return projects
+
+
+def update_project(
+    project_id,
+    *,
+    name=UNSET,
+    description=UNSET,
+    status=UNSET,
+    metadata=UNSET,
+    authorization=None,
+):
+    from memory.v2.schema_v3 import PROJECT_STATUSES, keyed_digest, utc_now_iso
+
+    request = {"project_id": str(project_id)}
+    if name is not UNSET:
+        request["name"] = name
+    if description is not UNSET:
+        request["description"] = description
+    if status is not UNSET:
+        request["status"] = status
+    if metadata is not UNSET:
+        request["metadata"] = metadata
+    _require_write_authorization(
+        authorization, "update_project", request, resource_id=str(project_id)
+    )
+
+    connection = _connect_db()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        _ensure_v3_table(connection, "projects")
+        replay, _ = _prior_receipt(connection, authorization, "update_project")
+        if replay:
+            connection.commit()
+            return True
+        row = connection.execute(
+            "SELECT name, name_hash, description, status, metadata FROM projects WHERE project_id = ?",
+            (str(project_id),),
+        ).fetchone()
+        if row is None:
+            connection.rollback()
+            return False
+        new_name_enc, new_hash, new_desc_enc, new_status, new_meta_enc = row
+        if name is not UNSET:
+            clean_name = (name or "").strip()
+            if not clean_name:
+                raise ValueError("Project name cannot be empty.")
+            new_name_enc = encrypt_value(clean_name)
+            new_hash = keyed_digest("project_name", clean_name)
+        if description is not UNSET:
+            new_desc_enc = encrypt_value(description)
+        if status is not UNSET:
+            clean_status = (status or "").strip().casefold()
+            if clean_status not in PROJECT_STATUSES:
+                raise ValueError(f"Invalid project status: {status!r}")
+            new_status = clean_status
+        if metadata is not UNSET:
+            new_meta_enc = encrypt_value(json.dumps(dict(metadata or {}), ensure_ascii=False, sort_keys=True))
+        connection.execute(
+            """
+            UPDATE projects
+            SET name = ?, name_hash = ?, description = ?, status = ?,
+                metadata = ?, updated_at = ?, request_id = ?
+            WHERE project_id = ?
+            """,
+            (new_name_enc, new_hash, new_desc_enc, new_status,
+             new_meta_enc, utc_now_iso(), authorization.request_id, str(project_id)),
+        )
+        _record_receipt_text(connection, authorization, "update_project", str(project_id))
+        _commit_authorized_write(connection, authorization, "update_project", str(project_id))
+        return True
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def purge_project(
+    project_id,
+    *,
+    cascade_memories=False,
+    cascade_episodes=False,
+    authorization=None,
+):
+    pid = str(project_id)
+    request = {
+        "project_id": pid,
+        "cascade_memories": bool(cascade_memories),
+        "cascade_episodes": bool(cascade_episodes),
+    }
+    _require_write_authorization(
+        authorization, "purge_project", request, resource_id=pid
+    )
+    connection = _connect_db()
+    try:
+        connection.execute("PRAGMA secure_delete = ON")
+        connection.execute("BEGIN IMMEDIATE")
+        _ensure_v3_table(connection, "projects")
+        replay, prior_count = _prior_receipt(connection, authorization, "purge_project")
+        if replay:
+            connection.commit()
+            return bool(prior_count)
+        tables = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")}
+        cursor = connection.cursor()
+        if cascade_memories and "project_id" in _table_columns(connection, "memories"):
+            mem_ids = [
+                r[0] for r in cursor.execute("SELECT id FROM memories WHERE project_id = ?", (pid,)).fetchall()
+            ]
+            for mid in mem_ids:
+                cursor.execute("DELETE FROM memories WHERE id = ?", (mid,))
+                cursor.execute("DELETE FROM memory_history WHERE memory_id = ?", (mid,))
+                _delete_entity_links(cursor, tables, "memory", mid)
+                if "memory_archive" in tables:
+                    cursor.execute("DELETE FROM memory_archive WHERE original_memory_id = ?", (mid,))
+        elif "project_id" in _table_columns(connection, "memories"):
+            cursor.execute("UPDATE memories SET project_id = NULL WHERE project_id = ?", (pid,))
+
+        if cascade_episodes and "episodes" in tables:
+            ep_ids = [
+                r[0] for r in cursor.execute("SELECT episode_id FROM episodes WHERE project_id = ?", (pid,)).fetchall()
+            ]
+            for eid in ep_ids:
+                cursor.execute("DELETE FROM episodes WHERE episode_id = ?", (eid,))
+                _delete_entity_links(cursor, tables, "episode", eid)
+        elif "episodes" in tables:
+            cursor.execute("UPDATE episodes SET project_id = NULL WHERE project_id = ?", (pid,))
+
+        _delete_entity_links(cursor, tables, "project", pid)
+        deleted = cursor.execute("DELETE FROM projects WHERE project_id = ?", (pid,)).rowcount
+        _record_receipt(connection, authorization, "purge_project", deleted)
+        _commit_authorized_write(connection, authorization, "purge_project", pid)
+        return deleted > 0
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def save_episode(
+    summary,
+    event_type,
+    *,
+    source="user_approved",
+    confidence=0.7,
+    sensitivity="normal",
+    project_id=None,
+    task_run_id=None,
+    provenance=None,
+    dedup_key_basis=None,
+    episode_id=None,
+    authorization=None,
+):
+    from memory.v2.episodes import EpisodeProposal, validate_episode_proposal
+    from memory.v2.schema_v3 import keyed_digest, utc_now_iso
+
+    proposal = validate_episode_proposal(
+        EpisodeProposal(
+            summary=summary,
+            event_type=event_type,
+            source=source,
+            confidence=confidence,
+            sensitivity=sensitivity,
+            project_id=project_id,
+            task_run_id=task_run_id,
+            provenance=dict(provenance or {}),
+            dedup_key_basis=dedup_key_basis or "",
+        )
+    )
+    request = proposal.to_request_dict()
+    _require_write_authorization(
+        authorization, "save_episode", request, resource_id=episode_id
+    )
+    eid = str(episode_id or f"ep_{uuid4().hex[:12]}")
+    dedup_key = keyed_digest("episode", proposal.dedup_key_basis)
+    now = utc_now_iso()
+    prov_payload = dict(proposal.provenance)
+    prov_payload.setdefault("request_id", authorization.request_id)
+    prov_payload.setdefault("source", authorization.source)
+
+    connection = _connect_db()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        _ensure_v3_table(connection, "episodes")
+        replay, _ = _prior_receipt(connection, authorization, "save_episode")
+        if replay:
+            existing = connection.execute(
+                "SELECT episode_id FROM episodes WHERE request_id = ?",
+                (authorization.request_id,),
+            ).fetchone()
+            connection.commit()
+            return existing[0] if existing else eid
+        existing_dup = connection.execute(
+            "SELECT episode_id FROM episodes WHERE dedup_key = ?", (dedup_key,)
+        ).fetchone()
+        if existing_dup is not None:
+            # Idempotent deduplication: return existing episode without duplicating.
+            _record_receipt_text(connection, authorization, "save_episode", existing_dup[0])
+            _commit_authorized_write(connection, authorization, "save_episode", existing_dup[0])
+            return existing_dup[0]
+        if proposal.project_id is not None:
+            if not _table_exists(connection, "projects") or not connection.execute(
+                "SELECT 1 FROM projects WHERE project_id = ?", (proposal.project_id,)
+            ).fetchone():
+                raise LookupError(f"Referenced project_id does not exist: {proposal.project_id}")
+        connection.execute(
+            """
+            INSERT INTO episodes
+                (episode_id, summary, event_type, source, created_at, updated_at,
+                 confidence, sensitivity, project_id, task_run_id, provenance,
+                 status, dedup_key, request_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+            """,
+            (
+                eid,
+                encrypt_value(proposal.summary),
+                proposal.event_type,
+                proposal.source,
+                now,
+                now,
+                proposal.confidence,
+                proposal.sensitivity,
+                proposal.project_id,
+                proposal.task_run_id,
+                encrypt_value(json.dumps(prov_payload, ensure_ascii=False, sort_keys=True)),
+                dedup_key,
+                authorization.request_id,
+            ),
+        )
+        _record_receipt_text(connection, authorization, "save_episode", eid)
+        _commit_authorized_write(connection, authorization, "save_episode", eid)
+        return eid
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def get_episodes(*, project_id=None, task_run_id=None, status="active", limit=100):
+    connection = connect_db()
+    try:
+        if not _table_exists(connection, "episodes"):
+            return []
+        clauses, params = [], []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if project_id is not None:
+            clauses.append("project_id = ?")
+            params.append(str(project_id))
+        if task_run_id is not None:
+            clauses.append("task_run_id = ?")
+            params.append(str(task_run_id))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        rows = connection.execute(
+            f"SELECT episode_id, summary, event_type, source, created_at, updated_at, "
+            f"confidence, sensitivity, project_id, task_run_id, provenance, status, request_id "
+            f"FROM episodes {where} ORDER BY created_at DESC, episode_id DESC LIMIT ?",
+            tuple(params),
+        ).fetchall()
+    finally:
+        connection.close()
+
+    episodes = []
+    for row in rows:
+        raw_prov = decrypt_value(row[10])
+        try:
+            prov = json.loads(raw_prov) if raw_prov else {}
+        except (TypeError, ValueError, json.JSONDecodeError):
+            prov = {}
+        episodes.append({
+            "episode_id": row[0],
+            "summary": decrypt_value(row[1]),
+            "event_type": row[2],
+            "source": row[3],
+            "created_at": row[4],
+            "updated_at": row[5],
+            "confidence": row[6],
+            "sensitivity": row[7],
+            "project_id": row[8],
+            "task_run_id": row[9],
+            "provenance": prov if isinstance(prov, dict) else {},
+            "status": row[11],
+            "request_id": row[12],
+        })
+    return episodes
+
+
+def archive_episode(episode_id, *, authorization=None):
+    eid = str(episode_id)
+    _require_write_authorization(
+        authorization, "archive_episode", {"episode_id": eid}, resource_id=eid
+    )
+    from memory.v2.schema_v3 import utc_now_iso
+
+    connection = _connect_db()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        _ensure_v3_table(connection, "episodes")
+        replay, prior = _prior_receipt(connection, authorization, "archive_episode")
+        if replay:
+            connection.commit()
+            return bool(prior)
+        changed = connection.execute(
+            "UPDATE episodes SET status = 'soft_deleted', updated_at = ?, request_id = ? "
+            "WHERE episode_id = ?",
+            (utc_now_iso(), authorization.request_id, eid),
+        ).rowcount
+        _record_receipt(connection, authorization, "archive_episode", changed)
+        _commit_authorized_write(connection, authorization, "archive_episode", eid)
+        return changed > 0
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def purge_episode(episode_id, *, authorization=None):
+    eid = str(episode_id)
+    _require_write_authorization(
+        authorization, "purge_episode", {"episode_id": eid}, resource_id=eid
+    )
+    connection = _connect_db()
+    try:
+        connection.execute("PRAGMA secure_delete = ON")
+        connection.execute("BEGIN IMMEDIATE")
+        _ensure_v3_table(connection, "episodes")
+        replay, prior = _prior_receipt(connection, authorization, "purge_episode")
+        if replay:
+            connection.commit()
+            return bool(prior)
+        tables = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")}
+        cursor = connection.cursor()
+        deleted = cursor.execute("DELETE FROM episodes WHERE episode_id = ?", (eid,)).rowcount
+        _delete_entity_links(cursor, tables, "episode", eid)
+        _record_receipt(connection, authorization, "purge_episode", deleted)
+        _commit_authorized_write(connection, authorization, "purge_episode", eid)
+        return deleted > 0
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def create_memory_link(
+    source_type,
+    source_id,
+    target_type,
+    target_id,
+    relation_type,
+    *,
+    provenance=None,
+    confidence=None,
+    authorization=None,
+):
+    from memory.v2.schema_v3 import (
+        LINK_ENTITY_TYPES,
+        LINK_RELATION_TYPES,
+        utc_now_iso,
+        validate_confidence,
+    )
+
+    if source_type not in LINK_ENTITY_TYPES or target_type not in LINK_ENTITY_TYPES:
+        raise ValueError("Invalid link entity type.")
+    if relation_type not in LINK_RELATION_TYPES:
+        raise ValueError(f"Invalid relation_type: {relation_type!r}")
+    conf = validate_confidence(confidence)
+    sid, tid = str(source_id), str(target_id)
+    request = {
+        "source_type": source_type,
+        "source_id": sid,
+        "target_type": target_type,
+        "target_id": tid,
+        "relation_type": relation_type,
+        "provenance": dict(provenance or {}),
+        "confidence": conf,
+    }
+    _require_write_authorization(
+        authorization, "create_memory_link", request, resource_id=None
+    )
+
+    connection = _connect_db()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        _ensure_v3_table(connection, "memory_links")
+        replay, prior_id = _prior_receipt(connection, authorization, "create_memory_link")
+        if replay:
+            connection.commit()
+            return prior_id
+        tables = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")}
+        cursor = connection.cursor()
+        _validate_entity_exists(cursor, tables, source_type, sid)
+        _validate_entity_exists(cursor, tables, target_type, tid)
+        prov_enc = encrypt_value(
+            json.dumps(dict(provenance or {}), ensure_ascii=False, sort_keys=True)
+        )
+        cursor.execute(
+            """
+            INSERT OR IGNORE INTO memory_links
+                (source_type, source_id, target_type, target_id, relation_type,
+                 provenance, confidence, created_at, status, request_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)
+            """,
+            (source_type, sid, target_type, tid, relation_type,
+             prov_enc, conf, utc_now_iso(), authorization.request_id),
+        )
+        if cursor.lastrowid:
+            link_id = cursor.lastrowid
+        else:
+            row = cursor.execute(
+                "SELECT link_id FROM memory_links WHERE source_type = ? AND source_id = ? "
+                "AND target_type = ? AND target_id = ? AND relation_type = ?",
+                (source_type, sid, target_type, tid, relation_type),
+            ).fetchone()
+            link_id = row[0] if row else 0
+        _record_receipt(connection, authorization, "create_memory_link", link_id)
+        _commit_authorized_write(connection, authorization, "create_memory_link", link_id)
+        return link_id
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def get_memory_links(
+    *,
+    source_type=None,
+    source_id=None,
+    target_type=None,
+    target_id=None,
+    relation_type=None,
+    status="active",
+):
+    connection = connect_db()
+    try:
+        if not _table_exists(connection, "memory_links"):
+            return []
+        clauses, params = [], []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if source_type is not None:
+            clauses.append("source_type = ?")
+            params.append(source_type)
+        if source_id is not None:
+            clauses.append("source_id = ?")
+            params.append(str(source_id))
+        if target_type is not None:
+            clauses.append("target_type = ?")
+            params.append(target_type)
+        if target_id is not None:
+            clauses.append("target_id = ?")
+            params.append(str(target_id))
+        if relation_type is not None:
+            clauses.append("relation_type = ?")
+            params.append(relation_type)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = connection.execute(
+            f"SELECT link_id, source_type, source_id, target_type, target_id, "
+            f"relation_type, provenance, confidence, created_at, status, request_id "
+            f"FROM memory_links {where} ORDER BY link_id",
+            tuple(params),
+        ).fetchall()
+    finally:
+        connection.close()
+
+    links = []
+    for row in rows:
+        raw_prov = decrypt_value(row[6])
+        try:
+            prov = json.loads(raw_prov) if raw_prov else {}
+        except (TypeError, ValueError, json.JSONDecodeError):
+            prov = {}
+        links.append({
+            "link_id": row[0],
+            "source_type": row[1],
+            "source_id": row[2],
+            "target_type": row[3],
+            "target_id": row[4],
+            "relation_type": row[5],
+            "provenance": prov if isinstance(prov, dict) else {},
+            "confidence": row[7],
+            "created_at": row[8],
+            "status": row[9],
+            "request_id": row[10],
+        })
+    return links
+
+
+def archive_memory_link(link_id, *, authorization=None):
+    lid = int(link_id)
+    _require_write_authorization(
+        authorization, "archive_memory_link", {"link_id": lid}, resource_id=lid
+    )
+    connection = _connect_db()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        _ensure_v3_table(connection, "memory_links")
+        replay, prior = _prior_receipt(connection, authorization, "archive_memory_link")
+        if replay:
+            connection.commit()
+            return bool(prior)
+        changed = connection.execute(
+            "UPDATE memory_links SET status = 'archived', request_id = ? WHERE link_id = ?",
+            (authorization.request_id, lid),
+        ).rowcount
+        _record_receipt(connection, authorization, "archive_memory_link", changed)
+        _commit_authorized_write(connection, authorization, "archive_memory_link", lid)
+        return changed > 0
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
         connection.close()

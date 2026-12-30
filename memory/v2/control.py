@@ -7,7 +7,7 @@ from .normalization import normalize_text, tokens
 
 def is_current(record, now=None):
     status = record.get("status") or "current"
-    if status in ("past", "archived"):
+    if status in ("past", "archived", "soft_deleted", "superseded"):
         return False
     if status.startswith("temporary:"):
         try:

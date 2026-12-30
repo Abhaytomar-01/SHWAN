@@ -30,6 +30,7 @@ GRANT_TTL_SECONDS = 60
 _MAINTENANCE_OPERATIONS = {
     "update_memory_metadata", "update_memory_embedding", "initialize_memory_schema",
     "operator_embedding_rebuild", "initialize_task_schema",
+    "migrate_memory_schema_v3",
 }
 
 
@@ -100,6 +101,7 @@ def _request_maintenance_grant(operation, request, *, resource_id=None, reason):
     if operation not in _MAINTENANCE_OPERATIONS or reason not in {
         "startup_metadata_backfill", "startup_embedding_backfill", "schema_initialization",
         "operator_embedding_rebuild", "task_schema_initialization",
+        "schema_v3_migration",
     }:
         raise PermissionError("This maintenance operation is not authorized.")
     request_id = uuid4().hex

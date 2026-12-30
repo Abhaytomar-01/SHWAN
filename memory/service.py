@@ -66,12 +66,19 @@ def _failed(authorization, operation):
 
 def save_memory(category, content, embedding=None, memory_type=None, subject=None,
                 status=None, attribute=None, value=None, source=None, *,
+                confidence=UNSET, valid_from=UNSET, valid_until=UNSET,
+                sensitivity=UNSET, embedding_model=UNSET, embedding_dim=UNSET,
+                project_id=UNSET, tags=UNSET,
                 authorization):
     _require_grant(authorization, "save_memory")
     try:
         return database.save_memory(
             category, content, embedding, memory_type, subject, status,
-            attribute, value, source, authorization=authorization,
+            attribute, value, source,
+            confidence=confidence, valid_from=valid_from, valid_until=valid_until,
+            sensitivity=sensitivity, embedding_model=embedding_model,
+            embedding_dim=embedding_dim, project_id=project_id, tags=tags,
+            authorization=authorization,
         )
     except Exception:
         _failed(authorization, "save_memory")
@@ -180,4 +187,142 @@ def update_memory_embedding_for_maintenance(memory_id, embedding, *, reason):
         "update_memory_embedding", request, resource_id=memory_id, reason=reason,
     )
     return update_memory_embedding(memory_id, embedding, authorization=grant)
+
+
+# ==========================================
+# MEMORY 2.0 TRUSTED SERVICE BOUNDARY
+# ==========================================
+
+def migrate_to_v3(*, authorization, backup_path=None):
+    from memory.v2 import schema_v3
+
+    _require_grant(authorization, "migrate_memory_schema_v3")
+    return schema_v3.migrate_to_v3(authorization=authorization, backup_path=backup_path)
+
+
+def soft_delete_memory(memory_id, *, authorization):
+    _require_grant(authorization, "soft_delete_memory")
+    try:
+        return database.soft_delete_memory(memory_id, authorization=authorization)
+    except Exception:
+        _failed(authorization, "soft_delete_memory")
+        raise
+
+
+def get_projects(*, status=None):
+    return database.get_projects(status=status)
+
+
+def save_project(name, description=None, *, status="active", metadata=None,
+                 project_id=None, authorization):
+    _require_grant(authorization, "save_project")
+    try:
+        return database.save_project(
+            name, description, status=status, metadata=metadata,
+            project_id=project_id, authorization=authorization,
+        )
+    except Exception:
+        _failed(authorization, "save_project")
+        raise
+
+
+def update_project(project_id, *, name=UNSET, description=UNSET,
+                   status=UNSET, metadata=UNSET, authorization):
+    _require_grant(authorization, "update_project")
+    try:
+        return database.update_project(
+            project_id, name=name, description=description,
+            status=status, metadata=metadata, authorization=authorization,
+        )
+    except Exception:
+        _failed(authorization, "update_project")
+        raise
+
+
+def purge_project(project_id, *, cascade_memories=False,
+                  cascade_episodes=False, authorization):
+    _require_grant(authorization, "purge_project")
+    try:
+        return database.purge_project(
+            project_id, cascade_memories=cascade_memories,
+            cascade_episodes=cascade_episodes, authorization=authorization,
+        )
+    except Exception:
+        _failed(authorization, "purge_project")
+        raise
+
+
+def get_episodes(*, project_id=None, task_run_id=None, status="active", limit=100):
+    return database.get_episodes(
+        project_id=project_id, task_run_id=task_run_id, status=status, limit=limit
+    )
+
+
+def save_episode(summary, event_type, *, source="user_approved", confidence=0.7,
+                 sensitivity="normal", project_id=None, task_run_id=None,
+                 provenance=None, dedup_key_basis=None, episode_id=None,
+                 authorization):
+    _require_grant(authorization, "save_episode")
+    try:
+        return database.save_episode(
+            summary, event_type, source=source, confidence=confidence,
+            sensitivity=sensitivity, project_id=project_id,
+            task_run_id=task_run_id, provenance=provenance,
+            dedup_key_basis=dedup_key_basis, episode_id=episode_id,
+            authorization=authorization,
+        )
+    except Exception:
+        _failed(authorization, "save_episode")
+        raise
+
+
+def archive_episode(episode_id, *, authorization):
+    _require_grant(authorization, "archive_episode")
+    try:
+        return database.archive_episode(episode_id, authorization=authorization)
+    except Exception:
+        _failed(authorization, "archive_episode")
+        raise
+
+
+def purge_episode(episode_id, *, authorization):
+    _require_grant(authorization, "purge_episode")
+    try:
+        return database.purge_episode(episode_id, authorization=authorization)
+    except Exception:
+        _failed(authorization, "purge_episode")
+        raise
+
+
+def get_memory_links(*, source_type=None, source_id=None, target_type=None,
+                     target_id=None, relation_type=None, status="active"):
+    return database.get_memory_links(
+        source_type=source_type, source_id=source_id,
+        target_type=target_type, target_id=target_id,
+        relation_type=relation_type, status=status,
+    )
+
+
+def create_memory_link(source_type, source_id, target_type, target_id,
+                       relation_type, *, provenance=None, confidence=None,
+                       authorization):
+    _require_grant(authorization, "create_memory_link")
+    try:
+        return database.create_memory_link(
+            source_type, source_id, target_type, target_id, relation_type,
+            provenance=provenance, confidence=confidence,
+            authorization=authorization,
+        )
+    except Exception:
+        _failed(authorization, "create_memory_link")
+        raise
+
+
+def archive_memory_link(link_id, *, authorization):
+    _require_grant(authorization, "archive_memory_link")
+    try:
+        return database.archive_memory_link(link_id, authorization=authorization)
+    except Exception:
+        _failed(authorization, "archive_memory_link")
+        raise
 

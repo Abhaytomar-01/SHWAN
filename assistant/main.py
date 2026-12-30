@@ -876,6 +876,7 @@ def generate_local_memory_answer(question):
     allowed_ids = {
         record["id"]
         for record in _filter_project_records(question, current_records())
+        if str(record.get("sensitivity") or "normal").casefold() not in ("sensitive", "restricted")
     }
 
     usable_memories = [
@@ -973,51 +974,40 @@ def current_records():
     return records
 
 
-_PROJECT_GENERIC_WORDS = frozenset(
-    "about active all any building creating current developing doing got have "
-    "know list making project projects remember show status tell update working".split()
-)
-
-
 def _is_project_record(record):
-    return record.get("category") == "project" or record.get("memory_type") == "project"
-
-
-def _project_topic_tokens(question):
-    from memory.v2.normalization import STOPWORDS, tokens
-    return tokens(question) - STOPWORDS - _PROJECT_GENERIC_WORDS
-
-
-def _project_topic_matches(question, record):
-    from memory.v2.normalization import STOPWORDS, tokens
-    q_tokens = _project_topic_tokens(question)
-    target_tokens = tokens(" ".join((record.get("value") or "", record.get("subject") or ""))) - STOPWORDS
-    return bool(q_tokens and target_tokens and (q_tokens & target_tokens))
-
-
-def _query_targets_project(question):
-    return bool(re.search(
-        r"\b(?:project|projects|building|working on|developing|creating)\b",
-        question.casefold(),
-    ))
+    return (
+        record.get("category") == "project"
+        or record.get("memory_type") == "project"
+        or bool(record.get("project_id"))
+    )
 
 
 def _filter_project_records(question, records):
-    """Deterministic cross-project isolation for both lexical and semantic paths."""
+    """Deterministic cross-project isolation powered by resolve_project()."""
+    from memory.v2.projects import resolve_project
+
     project_recs = [r for r in records if _is_project_record(r)]
     if not project_recs:
         return records
-    matched_ids = {r["id"] for r in project_recs if _project_topic_matches(question, r)}
-    if matched_ids:
+    candidates = [
+        {
+            "project_id": str(r["id"]),
+            "name": r.get("value") or r.get("subject") or "",
+            "subject": r.get("subject") or "",
+        }
+        for r in project_recs
+    ]
+    resolution = resolve_project(question, candidates)
+    if resolution.status == "unique":
+        allowed = set(resolution.project_ids)
         return [
             r for r in records
-            if not _is_project_record(r) or r["id"] in matched_ids
+            if not _is_project_record(r) or str(r["id"]) in allowed
         ]
-    # Generic "what projects am I working on?" query with no specific topic token.
-    if _query_targets_project(question) and not _project_topic_tokens(question):
+    if resolution.status == "overview":
         return records
-    # Generic non-project query or query about a specific unmatched project:
-    # do not leak unrelated project records via fallback paths.
+    # non_project, unmatched specific project, or AMBIGUOUS query:
+    # never leak unrelated or colliding project records.
     return [r for r in records if not _is_project_record(r)]
 
 
@@ -1028,7 +1018,10 @@ def get_context_memories(question, limit=5):
         return []
 
     records = current_records()
-    allowed_records = _filter_project_records(question, records)
+    allowed_records = [
+        r for r in _filter_project_records(question, records)
+        if str(r.get("sensitivity") or "normal").casefold() not in ("sensitive", "restricted")
+    ]
     allowed_ids = {r["id"] for r in allowed_records}
     found = []
 

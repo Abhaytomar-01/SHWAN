@@ -1,14 +1,13 @@
 
 import sqlite3
 import keyring
-import os
-import stat
 
 from pathlib import Path
 from cryptography.fernet import Fernet, InvalidToken
 from memory.authorization import request_memory_write_approval, consume_memory_write_grant
 from memory.database import connect_db_readonly
 from security.audit import record_security_event
+from security.sqlite_guard import open_exclusive_backup_file, open_writable_sqlite
 
 
 DATABASE_PATH = Path(__file__).resolve().parent / "memory.db"
@@ -68,57 +67,18 @@ def decrypt_all_layers(value, cipher):
 
 
 def _open_secure_db(path: Path) -> sqlite3.Connection:
-    parent = path.parent
-    if parent.is_symlink():
-        raise RuntimeError("Database parent directory must not be a symlink.")
-    if path.is_symlink():
-        raise RuntimeError("Database path must not be a symlink.")
-    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(path, flags)
-    try:
-        file_stat = os.fstat(descriptor)
-        if not stat.S_ISREG(file_stat.st_mode):
-            raise RuntimeError("Database path is not a regular file.")
-        os.fchmod(descriptor, 0o600)
-        expected_inode = (file_stat.st_dev, file_stat.st_ino)
-    finally:
-        os.close(descriptor)
-    connection = sqlite3.connect(path)
-    try:
-        after_stat = os.lstat(path)
-        if (
-            stat.S_ISLNK(after_stat.st_mode)
-            or not stat.S_ISREG(after_stat.st_mode)
-            or (after_stat.st_dev, after_stat.st_ino) != expected_inode
-        ):
-            raise RuntimeError("Database path changed during open.")
-    except Exception:
-        connection.close()
-        raise
-    return connection
+    return open_writable_sqlite(
+        path,
+        allow_create=False,
+        enforce_mode=0o600,
+        label="Database",
+        sqlite_connect=sqlite3.connect,
+    )
 
 
 def _create_backup():
-
-    if BACKUP_PATH.parent.is_symlink():
-        raise RuntimeError("Backup parent directory must not be a symlink.")
-    if BACKUP_PATH.exists() or BACKUP_PATH.is_symlink():
-        raise FileExistsError(
-            f"Backup already exists: {BACKUP_PATH}\n"
-            "Do not overwrite it. Rename it or choose another backup name."
-        )
-
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(BACKUP_PATH, flags, 0o600)
-    created_backup = True
+    open_exclusive_backup_file(BACKUP_PATH, mode=0o600)
     try:
-        try:
-            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                raise RuntimeError("Backup path is not a regular file.")
-            os.fchmod(descriptor, 0o600)
-        finally:
-            os.close(descriptor)
-
         source = connect_db_readonly(DATABASE_PATH)
         try:
             backup = _open_secure_db(BACKUP_PATH)
@@ -134,11 +94,10 @@ def _create_backup():
         finally:
             source.close()
     except Exception:
-        if created_backup:
-            try:
-                BACKUP_PATH.unlink(missing_ok=True)
-            except OSError:
-                pass
+        try:
+            BACKUP_PATH.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise
 
     print(f"Backup created and verified: {BACKUP_PATH}")
