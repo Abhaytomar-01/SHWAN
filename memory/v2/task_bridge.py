@@ -72,6 +72,16 @@ def propose_episode_from_task(
     if not task_id:
         return None
 
+    completed_actions = [
+        str(getattr(s, "tool_name", ""))
+        for s in subtasks
+        if getattr(s, "status", "") == "completed" and getattr(s, "tool_name", "")
+    ]
+    dependencies = {
+        str(getattr(s, "subtask_id", "")): list(getattr(s, "depends_on", ()) or ())
+        for s in subtasks
+        if getattr(s, "depends_on", ())
+    }
     proposal = EpisodeProposal(
         summary=summary,
         event_type="task_outcome",
@@ -82,8 +92,12 @@ def propose_episode_from_task(
         task_run_id=task_id,
         provenance={
             "task_run_id": task_id,
+            "original_request": str(getattr(task, "original_objective", "") or "")[:300],
             "task_outcome": outcome_str,
             "source_channel": str(getattr(task, "provenance", "text")),
+            "completed_actions": completed_actions,
+            "dependencies": dependencies,
+            "replan_count": int(getattr(task, "replan_count", 0) or 0),
             "step_counts": {"completed": completed, "failed": failed, "unknown": unknown},
         },
         dedup_key_basis=f"task_outcome|{task_id}|{outcome_str}",

@@ -580,9 +580,8 @@ class MemoryV2FoundationTests(unittest.TestCase):
             sensitive_query_request(sens_query),
             strong=True,
         )
-        allowed = retrieve_unified(
+        allowed = memory_service.retrieve_memories_unified(
             sens_query,
-            memories=memories,
             projects=projects,
             sensitive_access_authorization=sens_grant,
         )

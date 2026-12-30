@@ -24,12 +24,30 @@ def initialize_memory_store():
         connection.close()
 
 
-def get_memories():
-    return database.get_memories()
+def get_memories(*, sensitive_access_authorization=None, limit=None):
+    return database.get_memories(
+        sensitive_access_authorization=sensitive_access_authorization,
+        limit=limit,
+    )
 
 
-def get_structured_memories():
-    return database.get_structured_memories()
+def get_structured_memories(
+    *,
+    project_id=UNSET,
+    include_unscoped_with_project=False,
+    limit=None,
+    sensitive_access_authorization=None,
+    expected_request_id=None,
+    expected_policy_version=None,
+):
+    return database.get_structured_memories(
+        project_id=project_id,
+        include_unscoped_with_project=include_unscoped_with_project,
+        limit=limit,
+        sensitive_access_authorization=sensitive_access_authorization,
+        expected_request_id=expected_request_id,
+        expected_policy_version=expected_policy_version,
+    )
 
 
 def get_memories_without_embeddings():
@@ -256,10 +274,49 @@ def purge_project(project_id, *, cascade_memories=False,
         raise
 
 
-def get_episodes(*, project_id=None, task_run_id=None, status="active", limit=100):
+def get_episodes(
+    *,
+    project_id=None,
+    task_run_id=None,
+    status="active",
+    limit=100,
+    sensitive_access_authorization=None,
+):
     return database.get_episodes(
-        project_id=project_id, task_run_id=task_run_id, status=status, limit=limit
+        project_id=project_id,
+        task_run_id=task_run_id,
+        status=status,
+        limit=limit,
+        sensitive_access_authorization=sensitive_access_authorization,
     )
+
+
+def save_episode_with_task_link(
+    summary,
+    event_type,
+    *,
+    source="task_execution",
+    confidence=0.8,
+    sensitivity="normal",
+    project_id=None,
+    task_run_id=None,
+    provenance=None,
+    dedup_key_basis=None,
+    episode_id=None,
+    authorization,
+):
+    _require_grant(authorization, "save_episode_with_links")
+    try:
+        return database.save_episode_with_task_link(
+            summary, event_type, source=source, confidence=confidence,
+            sensitivity=sensitivity, project_id=project_id,
+            task_run_id=task_run_id, provenance=provenance,
+            dedup_key_basis=dedup_key_basis, episode_id=episode_id,
+            authorization=authorization,
+        )
+    except Exception:
+        _failed(authorization, "save_episode_with_links")
+        raise
 
 
 def save_episode(summary, event_type, *, source="user_approved", confidence=0.7,
@@ -331,7 +388,13 @@ def archive_memory_link(link_id, *, authorization):
         raise
 
 
-def authorize_sensitive_memory_read(query, *, request_id=None, source="typed"):
+def authorize_sensitive_memory_read(
+    query,
+    *,
+    request_id=None,
+    source="typed",
+    policy_version=None,
+):
     """Request strong typed confirmation for sensitive/restricted memory recall."""
     from memory.v2.retrieval import sensitive_query_request
 
@@ -344,6 +407,7 @@ def authorize_sensitive_memory_read(query, *, request_id=None, source="typed"):
         request_id=request_id,
         strong=True,
         source=source,
+        policy_version=policy_version,
     )
 
 
@@ -357,17 +421,42 @@ def retrieve_memories_unified(
     semantic_scores=None,
     active_project_id=None,
     sensitive_access_authorization=None,
+    expected_request_id=None,
+    expected_policy_version=None,
     limit=5,
     min_score=0.2,
     now=None,
 ):
-    """Trusted service entry point for unified Memory 2.0 retrieval."""
-    from memory.v2.retrieval import retrieve_unified
+    """Trusted service entry point for unified Memory 2.0 retrieval.
+
+    Consumes a query-bound sensitive-read grant ONCE at this boundary before
+    reading sensitive/restricted rows from SQLite. When no grant is passed,
+    SQL pre-filtering prevents sensitive/restricted rows from even being
+    decrypted.
+    """
+    from memory.v2.retrieval import _consume_sensitive_read_grant, retrieve_unified
+
+    internal_auth = None
+    if sensitive_access_authorization is not None:
+        if not _consume_sensitive_read_grant(
+            sensitive_access_authorization,
+            query,
+            expected_request_id=expected_request_id,
+            expected_policy_version=expected_policy_version,
+        ):
+            raise PermissionError(
+                "A valid, single-use authorization grant is required to read sensitive memories."
+            )
+        internal_auth = database._PREVERIFIED_SENSITIVE_READ
 
     if memories is None:
-        memories = get_structured_memories()
+        memories = get_structured_memories(
+            project_id=active_project_id if active_project_id is not None else UNSET,
+            include_unscoped_with_project=True,
+            sensitive_access_authorization=internal_auth,
+        )
     if episodes is None:
-        episodes = get_episodes()
+        episodes = get_episodes(sensitive_access_authorization=internal_auth)
     if projects is None:
         projects = get_projects()
     if links is None:
@@ -380,7 +469,7 @@ def retrieve_memories_unified(
         links=links,
         semantic_scores=semantic_scores,
         active_project_id=active_project_id,
-        sensitive_access_authorization=sensitive_access_authorization,
+        sensitive_access_authorization=internal_auth,
         limit=limit,
         min_score=min_score,
         now=now,

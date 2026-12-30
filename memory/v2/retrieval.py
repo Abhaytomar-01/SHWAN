@@ -160,28 +160,45 @@ def sensitive_query_request(query: str, *, scope: str = "sensitive_memory_read")
     return {"query_hash": digest, "scope": scope}
 
 
-def _consume_sensitive_read_grant(grant, query: str) -> bool:
+def _consume_sensitive_read_grant(
+    grant,
+    query: str,
+    *,
+    resource_id=None,
+    expected_request_id: str | None = None,
+    expected_policy_version: str | None = None,
+) -> bool:
     """Validate a genuine, single-use, query-bound AuthorizationGrant for sensitive reads.
 
-    Booleans, arbitrary objects, wrong-scope, wrong-query, expired, or reused
-    grants are strictly rejected. Never logs raw query or memory content.
+    Booleans, arbitrary objects, wrong-scope, wrong-query, wrong-policy-version,
+    expired, or reused grants are strictly rejected. Audit write failure fails
+    closed. Never logs raw query or memory content.
     """
     from memory.authorization import MemoryWriteGrant, consume_memory_write_grant
 
     if not isinstance(grant, MemoryWriteGrant):
-        record_security_event(
-            "sensitive_memory_read_denied",
-            operation="read_sensitive_memory",
-            decision="denied",
-            reason_code="non_grant_authorization",
-            source="memory_retrieval",
-        )
+        try:
+            record_security_event(
+                "sensitive_memory_read_denied",
+                operation="read_sensitive_memory",
+                decision="denied",
+                reason_code="non_grant_authorization",
+                source="memory_retrieval",
+            )
+        except Exception:
+            pass
         return False
     request = sensitive_query_request(query)
     ok = consume_memory_write_grant(
-        grant, "read_sensitive_memory", request, resource_id=None
+        grant,
+        "read_sensitive_memory",
+        request,
+        resource_id=resource_id,
+        expected_request_id=expected_request_id,
+        expected_policy_version=expected_policy_version,
     )
     if ok:
+        # Fail closed if mandatory audit recording fails.
         record_security_event(
             "sensitive_memory_read_granted",
             operation="read_sensitive_memory",
@@ -189,17 +206,22 @@ def _consume_sensitive_read_grant(grant, query: str) -> bool:
             grant_id=grant.grant_id,
             decision="approved",
             source=grant.source,
+            policy_version=grant.policy_version,
         )
     else:
-        record_security_event(
-            "sensitive_memory_read_denied",
-            operation="read_sensitive_memory",
-            request_id=grant.request_id,
-            grant_id=grant.grant_id,
-            decision="denied",
-            reason_code="invalid_expired_reused_or_mismatched_grant",
-            source=grant.source,
-        )
+        try:
+            record_security_event(
+                "sensitive_memory_read_denied",
+                operation="read_sensitive_memory",
+                request_id=grant.request_id,
+                grant_id=grant.grant_id,
+                decision="denied",
+                reason_code="invalid_expired_reused_or_mismatched_grant",
+                source=grant.source,
+                policy_version=grant.policy_version,
+            )
+        except Exception:
+            pass
     return ok
 
 
@@ -226,6 +248,8 @@ def retrieve_unified(
     semantic_scores: dict[tuple[str, str], float] | None = None,
     active_project_id: str | None = None,
     sensitive_access_authorization=None,
+    expected_request_id: str | None = None,
+    expected_policy_version: str | None = None,
     limit: int = 5,
     min_score: float = 0.2,
     now: datetime | None = None,
@@ -237,9 +261,18 @@ def retrieve_unified(
     ``read_sensitive_memory``. Booleans and invalid grants raise
     ``PermissionError`` (fail-closed) without revealing protected records.
     """
+    from memory import database as _db
+
     sensitive_authorized = False
-    if sensitive_access_authorization is not None:
-        if not _consume_sensitive_read_grant(sensitive_access_authorization, query):
+    if sensitive_access_authorization is _db._PREVERIFIED_SENSITIVE_READ:
+        sensitive_authorized = True
+    elif sensitive_access_authorization is not None:
+        if not _consume_sensitive_read_grant(
+            sensitive_access_authorization,
+            query,
+            expected_request_id=expected_request_id,
+            expected_policy_version=expected_policy_version,
+        ):
             raise PermissionError(
                 "A valid, single-use authorization grant is required to read sensitive memories."
             )

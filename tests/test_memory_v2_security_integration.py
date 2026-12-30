@@ -163,15 +163,15 @@ class MemoryV2SecurityIntegrationTests(unittest.TestCase):
              patch("builtins.input", return_value="no"):
             self.assertIsNone(memory_service.authorize_sensitive_memory_read(query))
 
-        # 8. Valid grant succeeds ONCE; reuse is rejected!
+        # 8. Valid grant succeeds ONCE through SQL -> decrypt -> retrieve; reuse is rejected!
         good = self._approve("read_sensitive_memory", sensitive_query_request(query), strong=True)
         res = memory_service.retrieve_memories_unified(
-            query, memories=memories, sensitive_access_authorization=good
+            query, sensitive_access_authorization=good
         )
         self.assertTrue(any("TOPSECRET-42" in h.content for h in res.hits))
         with self.assertRaises(PermissionError):
             memory_service.retrieve_memories_unified(
-                query, memories=memories, sensitive_access_authorization=good
+                query, sensitive_access_authorization=good
             )
 
         # 9. Audit log contains ZERO sensitive content or raw query.

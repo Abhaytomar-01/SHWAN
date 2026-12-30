@@ -21,8 +21,8 @@ from memory.service import (
     update_memory_embedding_for_maintenance,
     soft_delete_memory,
     get_projects, get_episodes, get_memory_links,
-    purge_project, save_episode, create_memory_link,
-    retrieve_memories_unified,
+    purge_project, save_episode, save_episode_with_task_link, create_memory_link,
+    update_project, retrieve_memories_unified,
     has_v3_schema,
 )
 from assistant.core import SHWANCore
@@ -624,6 +624,10 @@ def rebuild_all_memory_embeddings():
     print("All memory embeddings rebuilt successfully.")
 
 
+def _is_non_sensitive_record(record):
+    return str(record.get("sensitivity") or "normal").casefold() not in ("sensitive", "restricted")
+
+
 def retrieve_relevant_memories(
     question,
     limit=5,
@@ -635,17 +639,22 @@ def retrieve_relevant_memories(
         purpose="query"
     )
 
-    past_ids = {
-        record["id"] for record in get_structured_memories()
-        if not is_current(record)
-    }
-    memories = [m for m in get_memories() if m[0] not in past_ids]
+    # Single read avoids double decryption and strictly excludes
+    # non-current, sensitive, and restricted records.
+    memories = [
+        record for record in get_structured_memories()
+        if is_current(record) and _is_non_sensitive_record(record)
+    ]
 
     scored_memories = []
 
     for memory in memories:
 
-        memory_id, category, content, created_at, embedding_data = memory
+        memory_id = memory["id"]
+        category = memory["category"]
+        content = memory["content"]
+        created_at = memory["created_at"]
+        embedding_data = memory.get("embedding")
 
         if not embedding_data:
             continue
@@ -712,7 +721,7 @@ def retrieve_relevant_memories(
 
 def display_structured_memory():
 
-    memories = get_structured_memories()
+    memories = [m for m in get_structured_memories() if _is_non_sensitive_record(m)]
 
     if not memories:
 
@@ -743,7 +752,7 @@ def display_structured_memory():
 
 def display_memories():
 
-    memories = get_memories()
+    memories = [m for m in get_structured_memories() if _is_non_sensitive_record(m)]
 
     if not memories:
 
@@ -754,12 +763,10 @@ def display_memories():
 
     for memory in memories:
 
-        memory_id, category, content, created_at, embedding = memory
-
-        print(f"\nID: {memory_id}")
-        print(f"Category: {category}")
-        print(f"Content: {content}")
-        print(f"Created: {created_at}")
+        print(f"\nID: {memory['id']}")
+        print(f"Category: {memory['category']}")
+        print(f"Content: {memory['content']}")
+        print(f"Created: {memory['created_at']}")
 
     print("\n--------------------")
 
@@ -962,12 +969,12 @@ RECALL_CATEGORIES = ("personal", "general", "project")
 
 
 def current_records():
-    """Current memories, with attribute and value filled in for older ones."""
+    """Current, non-sensitive memories, with attribute and value filled in for older ones."""
 
     records = []
 
     for record in get_structured_memories():
-        if not is_current(record) or record["category"] not in RECALL_CATEGORIES:
+        if not is_current(record) or not _is_non_sensitive_record(record) or record["category"] not in RECALL_CATEGORIES:
             continue
         if not record.get("attribute"):
             facts = extract_facts(record["content"] or "")
@@ -1090,16 +1097,16 @@ _DEFAULT_GET_CONTEXT_MEMORIES = get_context_memories
 
 
 def offer_task_episode_approval(proposal, *, source="typed"):
-    """Ask the user before persisting a grounded task-outcome episode.
+    """Ask the user before persisting a grounded task-outcome episode and its links.
 
-    Never persists unapproved episodes. Uses identical voice/text authorization.
-    Returns the saved episode_id or None if declined/unavailable.
+    Uses ONE single-use grant and ONE atomic SQLite transaction so the episode
+    and its task_run/project links either commit together or roll back cleanly.
     """
     if proposal is None:
         return None
-    req = proposal.to_request_dict()
+    req = {**proposal.to_request_dict(), "atomic_links": True}
     grant = authorize_user_write(
-        "save_episode",
+        "save_episode_with_links",
         req,
         f"Save this task outcome to episodic memory? {proposal.summary}",
         spoken_prompt=f"Should I remember this outcome: {proposal.summary}",
@@ -1108,7 +1115,7 @@ def offer_task_episode_approval(proposal, *, source="typed"):
     if grant is None:
         return None
     try:
-        episode_id = save_episode(
+        res = save_episode_with_task_link(
             req["summary"],
             req["event_type"],
             source=req["source"],
@@ -1120,44 +1127,72 @@ def offer_task_episode_approval(proposal, *, source="typed"):
             dedup_key_basis=req["dedup_key_basis"],
             authorization=grant,
         )
-        if proposal.task_run_id:
-            link_grant = authorize_user_write(
-                "create_memory_link",
-                {
-                    "source_type": "episode",
-                    "source_id": str(episode_id),
-                    "target_type": "task_run",
-                    "target_id": str(proposal.task_run_id),
-                    "relation_type": "relates_to_task_run",
-                    "provenance": {"task_run_id": str(proposal.task_run_id)},
-                    "confidence": proposal.confidence,
-                },
-                "Link this episode to the task run?",
-                spoken_prompt="Should I link this memory to that task?",
-                source=source,
-            )
-            if link_grant is not None:
-                create_memory_link(
-                    "episode", episode_id,
-                    "task_run", str(proposal.task_run_id),
-                    "relates_to_task_run",
-                    provenance={"task_run_id": str(proposal.task_run_id)},
-                    confidence=proposal.confidence,
-                    authorization=link_grant,
-                )
-        return episode_id
+        return res["episode_id"]
     except Exception as error:
         print(f"[Episode save failed: {type(error).__name__}]")
         return None
 
 
-def handle_memory_lifecycle(message):
+def _episode_is_completed_success(episode):
+    """Strict outcome check: missing task_outcome NEVER defaults to success."""
+    ev_type = str(episode.get("event_type") or "").casefold()
+    prov = episode.get("provenance") or {}
+    raw_outcome = prov.get("task_outcome")
+    if ev_type == "task_outcome":
+        return str(raw_outcome or "unknown").casefold() == "success"
+    if raw_outcome is None:
+        return True
+    return str(raw_outcome).casefold() == "success"
+
+
+def handle_memory_lifecycle(message, *, messages=None):
     """Handle natural-language Memory 2.0 lifecycle requests safely.
 
     Returns a reply string when handled, or None to fall through to normal flow.
     """
     from memory.v2.lifecycle import classify_lifecycle_intent
     from memory.v2.projects import resolve_project
+
+    # Handle multi-turn pending memory correction confirmation/application.
+    if messages and messages[-1].get("pending_memory_action") == "correct":
+        match = re.fullmatch(r"\s*(\d+)\s*[:=-]\s*(.+?)\s*", message or "")
+        if match:
+            mid = int(match.group(1))
+            new_text = match.group(2).strip()
+            existing = next((r for r in get_structured_memories() if r["id"] == mid and _is_non_sensitive_record(r)), None)
+            if existing is None:
+                return f"I couldn't find an active non-sensitive memory with ID {mid}."
+            emb = None
+            try:
+                emb = generate_embedding(new_text, purpose="document")
+            except Exception:
+                emb = []
+            req = dict(
+                memory_id=mid,
+                new_category=existing["category"],
+                new_content=new_text,
+                new_embedding=emb or [],
+                memory_type=existing.get("memory_type"),
+                subject=existing.get("subject"),
+                status="current",
+            )
+            grant = authorize_user_write(
+                "update_memory_with_history",
+                req,
+                f"Update memory [{mid}] to: '{new_text}'?",
+                resource_id=mid,
+                strong=True,
+            )
+            if grant is None:
+                return "Correction cancelled. Nothing was changed."
+            update_memory_with_history(
+                mid, existing["category"], new_text, emb or [],
+                existing.get("memory_type"), existing.get("subject"), "current",
+                authorization=grant,
+            )
+            return f"Updated memory {mid}. Its previous version is preserved in history."
+        if re.fullmatch(r"\s*(?:cancel|never mind|stop|no)\s*[.!]?\s*", message or "", re.I):
+            return "Correction cancelled."
 
     intent = classify_lifecycle_intent(message)
     if intent is None:
@@ -1168,6 +1203,47 @@ def handle_memory_lifecycle(message):
             "Which specific memory or project do you want me to forget? "
             "I won't delete anything without knowing the exact target."
         )
+
+    if intent.kind == "archive_project":
+        try:
+            projects = get_projects(status="active")
+        except Exception:
+            projects = []
+        if not intent.target:
+            return "Which active project should I mark as archived? I won't archive anything without a specific name."
+        resolution = resolve_project(intent.target, projects)
+        if resolution.status == "ambiguous":
+            names = ", ".join(resolution.candidate_names)
+            return f"Multiple projects match ({names}). Which one should I archive?"
+        if resolution.status != "unique":
+            return f"I couldn't find an active project matching '{intent.target}'."
+        pid = resolution.project_ids[0]
+        label = resolution.candidate_names[0]
+        grant = authorize_user_write(
+            "update_project",
+            {"project_id": pid, "status": "archived"},
+            f"Archive project '{label}'? Its memories and history will be preserved.",
+            spoken_prompt=f"Should I archive project {label}?",
+            resource_id=pid,
+        )
+        if grant is None:
+            return "Nothing was archived."
+        update_project(pid, status="archived", authorization=grant)
+        return f"Archived project '{label}'. Its memories and history are preserved."
+
+    if intent.kind == "recall_last_task":
+        try:
+            eps = [
+                e for e in get_episodes(limit=20)
+                if e.get("event_type") == "task_outcome" and _is_non_sensitive_record(e)
+            ]
+        except Exception:
+            eps = []
+        if not eps:
+            return "I don't have any saved task-outcome episodes yet."
+        latest = eps[0]
+        outcome = str((latest.get("provenance") or {}).get("task_outcome") or "unknown")
+        return f"Last recorded task ({outcome}): {latest['summary']}"
 
     if intent.kind == "forget_project":
         try:
@@ -1196,7 +1272,10 @@ def handle_memory_lifecycle(message):
         return f"Permanently deleted project '{label}' and its linked records."
 
     if intent.kind == "soft_delete":
-        matches = [r for r in get_structured_memories() if is_current(r) and mentions(r, intent.target)]
+        matches = [
+            r for r in get_structured_memories()
+            if is_current(r) and _is_non_sensitive_record(r) and mentions(r, intent.target)
+        ]
         if not matches:
             return "I found no matching active memory to archive."
         if len(matches) > 1:
@@ -1219,8 +1298,7 @@ def handle_memory_lifecycle(message):
         try:
             eps = [
                 e for e in get_episodes()
-                if e.get("event_type") == "decision"
-                and str(e.get("sensitivity") or "normal").casefold() not in ("sensitive", "restricted")
+                if e.get("event_type") == "decision" and _is_non_sensitive_record(e)
             ]
         except Exception:
             eps = []
@@ -1233,8 +1311,8 @@ def handle_memory_lifecycle(message):
             eps = [
                 e for e in get_episodes()
                 if e.get("event_type") in ("milestone", "task_outcome", "outcome")
-                and str(e.get("sensitivity") or "normal").casefold() not in ("sensitive", "restricted")
-                and str((e.get("provenance") or {}).get("task_outcome", "success")).casefold() == "success"
+                and _is_non_sensitive_record(e)
+                and _episode_is_completed_success(e)
             ]
         except Exception:
             eps = []
@@ -1252,10 +1330,15 @@ def handle_memory_lifecycle(message):
         return "Here is what I remember: " + "; ".join(lines)
 
     if intent.kind in ("outdated", "correct"):
-        return (
+        reply = (
             "Which specific memory should I update or mark as outdated? "
+            "Reply with '<id>: <corrected text>' (or say 'cancel'). "
             "I won't overwrite any saved fact without your confirmation."
         )
+        if messages is not None:
+            messages.append({"role": "user", "content": message})
+            messages.append({"role": "assistant", "content": reply, "pending_memory_action": "correct"})
+        return reply
 
     return None
 
@@ -2293,8 +2376,10 @@ def _handle_message(core, messages, user_input, *, reply_language=None, source="
     # ------------------------------------------------------------------
     # Memory control (forget / mark finished) & Memory 2.0 lifecycle
     # ------------------------------------------------------------------
-    lifecycle_reply = handle_memory_lifecycle(user_input)
+    lifecycle_reply = handle_memory_lifecycle(user_input, messages=messages)
     if lifecycle_reply is not None:
+        if messages and messages[-1].get("pending_memory_action") == "correct" and messages[-1].get("content") == lifecycle_reply:
+            return lifecycle_reply
         return _record(lifecycle_reply)
 
     if control_memories(user_input):

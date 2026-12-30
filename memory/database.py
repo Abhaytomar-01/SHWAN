@@ -652,15 +652,79 @@ def save_memory_with_replacements(category, content, embedding=None, memory_type
 # MEMORY RETRIEVAL
 # ==========================================
 
-def get_memories():
+_SENSITIVE_SQL_CLAUSE = "COALESCE(sensitivity, 'normal') NOT IN ('sensitive', 'restricted')"
+# Unforgeable module-private capability passed only after the trusted service
+# boundary has consumed and audited a real AuthorizationGrant once.
+_PREVERIFIED_SENSITIVE_READ = object()
 
+
+def _resolve_sensitive_read_permission(
+    authorization,
+    *,
+    scope="sensitive_memory_read_all",
+    resource_id=None,
+    expected_request_id=None,
+    expected_policy_version=None,
+):
+    if authorization is None:
+        return False
+    if authorization is _PREVERIFIED_SENSITIVE_READ:
+        return True
+    request = {"scope": scope}
+    ok = consume_memory_write_grant(
+        authorization,
+        "read_sensitive_memory",
+        request,
+        resource_id=resource_id,
+        expected_request_id=expected_request_id,
+        expected_policy_version=expected_policy_version,
+    )
+    if not ok:
+        record_security_event(
+            "sensitive_memory_read_denied",
+            operation="read_sensitive_memory",
+            request_id=getattr(authorization, "request_id", None),
+            grant_id=getattr(authorization, "grant_id", None),
+            decision="denied",
+            reason_code="invalid_expired_reused_or_mismatched_grant",
+            source=getattr(authorization, "source", "memory_database"),
+        )
+        raise PermissionError(
+            "A valid, single-use authorization grant is required to read sensitive memories."
+        )
+    # Fail closed if mandatory audit write fails.
+    record_security_event(
+        "sensitive_memory_read_granted",
+        operation="read_sensitive_memory",
+        request_id=authorization.request_id,
+        grant_id=authorization.grant_id,
+        decision="approved",
+        source=authorization.source,
+        policy_version=authorization.policy_version,
+    )
+    return True
+
+
+def get_memories(*, sensitive_access_authorization=None, limit=None):
+    allow_sensitive = _resolve_sensitive_read_permission(
+        sensitive_access_authorization, scope="sensitive_memory_read_all"
+    )
     connection = connect_db()
 
     try:
 
         cursor = connection.cursor()
+        cols = _table_columns(connection, "memories")
+        clauses, params = [], []
+        if "sensitivity" in cols and not allow_sensitive:
+            clauses.append(_SENSITIVE_SQL_CLAUSE)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        limit_sql = ""
+        if limit is not None:
+            limit_sql = " LIMIT ?"
+            params.append(max(1, int(limit)))
 
-        cursor.execute("""
+        cursor.execute(f"""
             SELECT
                 id,
                 category,
@@ -668,8 +732,9 @@ def get_memories():
                 created_at,
                 embedding
             FROM memories
-            ORDER BY id
-        """)
+            {where}
+            ORDER BY id{limit_sql}
+        """, tuple(params))
 
         records = cursor.fetchall()
 
@@ -694,8 +759,21 @@ def get_memories():
     return memories
 
 
-def get_structured_memories():
-
+def get_structured_memories(
+    *,
+    project_id=UNSET,
+    include_unscoped_with_project=False,
+    limit=None,
+    sensitive_access_authorization=None,
+    expected_request_id=None,
+    expected_policy_version=None,
+):
+    allow_sensitive = _resolve_sensitive_read_permission(
+        sensitive_access_authorization,
+        scope="sensitive_memory_read_all",
+        expected_request_id=expected_request_id,
+        expected_policy_version=expected_policy_version,
+    )
     connection = connect_db()
 
     try:
@@ -703,19 +781,37 @@ def get_structured_memories():
         cursor = connection.cursor()
         cols = _table_columns(connection, "memories")
         has_v3 = "updated_at" in cols and "sensitivity" in cols
+        clauses, params = [], []
+        if has_v3 and not allow_sensitive:
+            clauses.append(_SENSITIVE_SQL_CLAUSE)
+        if has_v3 and project_id is not UNSET:
+            if project_id is None:
+                clauses.append("project_id IS NULL")
+            elif include_unscoped_with_project:
+                clauses.append("(project_id = ? OR project_id IS NULL)")
+                params.append(str(project_id))
+            else:
+                clauses.append("project_id = ?")
+                params.append(str(project_id))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        limit_sql = ""
+        if limit is not None:
+            limit_sql = " LIMIT ?"
+            params.append(max(1, int(limit)))
 
         if has_v3:
-            cursor.execute("""
+            cursor.execute(f"""
                 SELECT
                     id, category, content, created_at, embedding,
                     memory_type, subject, status, attribute, value, source,
                     updated_at, confidence, valid_from, valid_until,
                     sensitivity, embedding_model, embedding_dim, project_id, tags
                 FROM memories
-                ORDER BY id
-            """)
+                {where}
+                ORDER BY id{limit_sql}
+            """, tuple(params))
         else:
-            cursor.execute("""
+            cursor.execute(f"""
                 SELECT
                     id,
                     category,
@@ -729,8 +825,8 @@ def get_structured_memories():
                     value,
                     source
                 FROM memories
-                ORDER BY id
-            """)
+                ORDER BY id{limit_sql}
+            """, tuple(params))
 
         records = cursor.fetchall()
 
@@ -1739,12 +1835,24 @@ def save_episode(
         connection.close()
 
 
-def get_episodes(*, project_id=None, task_run_id=None, status="active", limit=100):
+def get_episodes(
+    *,
+    project_id=None,
+    task_run_id=None,
+    status="active",
+    limit=100,
+    sensitive_access_authorization=None,
+):
+    allow_sensitive = _resolve_sensitive_read_permission(
+        sensitive_access_authorization, scope="sensitive_memory_read_all"
+    )
     connection = connect_db()
     try:
         if not _table_exists(connection, "episodes"):
             return []
         clauses, params = [], []
+        if not allow_sensitive:
+            clauses.append(_SENSITIVE_SQL_CLAUSE)
         if status is not None:
             clauses.append("status = ?")
             params.append(status)
@@ -1788,6 +1896,150 @@ def get_episodes(*, project_id=None, task_run_id=None, status="active", limit=10
             "request_id": row[12],
         })
     return episodes
+
+
+def save_episode_with_task_link(
+    summary,
+    event_type,
+    *,
+    source="task_execution",
+    confidence=0.8,
+    sensitivity="normal",
+    project_id=None,
+    task_run_id=None,
+    provenance=None,
+    dedup_key_basis=None,
+    episode_id=None,
+    authorization=None,
+):
+    """Atomically save a grounded episode and its task_run/project links in ONE transaction."""
+    from memory.v2.episodes import EpisodeProposal, validate_episode_proposal
+    from memory.v2.schema_v3 import keyed_digest, utc_now_iso
+
+    prov_in = dict(provenance or {})
+    actual_outcome = prov_in.get("task_outcome")
+    # Missing outcome for task_outcome events must remain 'unknown', never default to 'success'.
+    if event_type == "task_outcome" and actual_outcome is None:
+        actual_outcome = "unknown"
+        prov_in["task_outcome"] = "unknown"
+
+    proposal = validate_episode_proposal(
+        EpisodeProposal(
+            summary=summary,
+            event_type=event_type,
+            source=source,
+            confidence=confidence,
+            sensitivity=sensitivity,
+            project_id=project_id,
+            task_run_id=task_run_id,
+            provenance=prov_in,
+            dedup_key_basis=dedup_key_basis or "",
+        ),
+        actual_task_outcome=actual_outcome,
+    )
+    request = {**proposal.to_request_dict(), "atomic_links": True}
+    _require_write_authorization(
+        authorization, "save_episode_with_links", request, resource_id=episode_id
+    )
+    eid = str(episode_id or f"ep_{uuid4().hex[:12]}")
+    dedup_key = keyed_digest("episode", proposal.dedup_key_basis)
+    now = utc_now_iso()
+    prov_payload = dict(proposal.provenance)
+    prov_payload.setdefault("request_id", authorization.request_id)
+    prov_payload.setdefault("source", authorization.source)
+
+    connection = _connect_db()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        _ensure_v3_table(connection, "episodes")
+        _ensure_v3_table(connection, "memory_links")
+        replay, _ = _prior_receipt(connection, authorization, "save_episode_with_links")
+        if replay:
+            existing = connection.execute(
+                "SELECT episode_id FROM episodes WHERE request_id = ?",
+                (authorization.request_id,),
+            ).fetchone()
+            connection.commit()
+            return {"episode_id": existing[0] if existing else eid, "links": [], "replayed": True}
+
+        cursor = connection.cursor()
+        if proposal.project_id is not None:
+            if not _table_exists(connection, "projects") or not cursor.execute(
+                "SELECT 1 FROM projects WHERE project_id = ?", (proposal.project_id,)
+            ).fetchone():
+                raise LookupError(f"Referenced project_id does not exist: {proposal.project_id}")
+
+        existing_dup = cursor.execute(
+            "SELECT episode_id FROM episodes WHERE dedup_key = ?", (dedup_key,)
+        ).fetchone()
+        if existing_dup is not None:
+            eid = existing_dup[0]
+        else:
+            cursor.execute(
+                """
+                INSERT INTO episodes
+                    (episode_id, summary, event_type, source, created_at, updated_at,
+                     confidence, sensitivity, project_id, task_run_id, provenance,
+                     status, dedup_key, request_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+                """,
+                (
+                    eid,
+                    encrypt_value(proposal.summary),
+                    proposal.event_type,
+                    proposal.source,
+                    now,
+                    now,
+                    proposal.confidence,
+                    proposal.sensitivity,
+                    proposal.project_id,
+                    proposal.task_run_id,
+                    encrypt_value(json.dumps(prov_payload, ensure_ascii=False, sort_keys=True)),
+                    dedup_key,
+                    authorization.request_id,
+                ),
+            )
+
+        links_created = []
+        link_specs = []
+        if proposal.task_run_id:
+            link_specs.append(("task_run", str(proposal.task_run_id), "relates_to_task_run"))
+        if proposal.project_id:
+            link_specs.append(("project", str(proposal.project_id), "relates_to_project"))
+        for target_type, target_id, rel_type in link_specs:
+            lprov = encrypt_value(json.dumps(
+                {"request_id": authorization.request_id, target_type: target_id},
+                ensure_ascii=False, sort_keys=True,
+            ))
+            cursor.execute(
+                """
+                INSERT OR IGNORE INTO memory_links
+                    (source_type, source_id, target_type, target_id, relation_type,
+                     provenance, confidence, created_at, status, request_id)
+                VALUES ('episode', ?, ?, ?, ?, ?, ?, ?, 'active', ?)
+                """,
+                (eid, target_type, target_id, rel_type, lprov,
+                 proposal.confidence, now, authorization.request_id),
+            )
+            if cursor.lastrowid:
+                links_created.append(cursor.lastrowid)
+            else:
+                row = cursor.execute(
+                    "SELECT link_id FROM memory_links WHERE source_type = 'episode' "
+                    "AND source_id = ? AND target_type = ? AND target_id = ? AND relation_type = ?",
+                    (eid, target_type, target_id, rel_type),
+                ).fetchone()
+                if row:
+                    links_created.append(row[0])
+
+        _record_receipt_text(connection, authorization, "save_episode_with_links", eid)
+        _commit_authorized_write(connection, authorization, "save_episode_with_links", eid)
+        return {"episode_id": eid, "links": links_created, "replayed": False}
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
 
 
 def archive_episode(episode_id, *, authorization=None):

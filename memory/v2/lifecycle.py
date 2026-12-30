@@ -90,14 +90,33 @@ def classify_lifecycle_intent(message: str) -> MemoryLifecycleIntent | None:
             is_broad_delete=False,
         )
 
+    # Project retirement / archival ("I no longer work on that project / SHWAN").
+    m = re.fullmatch(
+        r"(?:i\s+(?:no longer|don't|stopped)\s+work(?:ing)?\s+on\s+)(?:my\s+|the\s+)?(.+?)(?:\s+project)?[.!]*\s*",
+        text,
+        re.IGNORECASE,
+    )
+    if m:
+        target = m.group(1).strip()
+        if target.casefold() in ("it", "this", "that", "this project", "that project", "project"):
+            return MemoryLifecycleIntent("archive_project", target="", requires_explicit_confirmation=True)
+        return MemoryLifecycleIntent("archive_project", target=target, requires_explicit_confirmation=True)
+
+    # Recall last task execution outcome honestly.
+    if re.search(
+        r"\bwhat happened (?:when we last worked on|with|to) (?:this|that|my|the)\s+(?:last\s+)?task\b",
+        lowered,
+    ):
+        return MemoryLifecycleIntent("recall_last_task", target=text)
+
     # Outdated / correction markers.
     if re.search(
-        r"\b(?:that(?:'s| is)?\s+outdated|this\s+is\s+outdated|no longer (?:true|accurate|current)|outdated info)\b",
+        r"\b(?:that(?:'s| is)?\s+outdated|this\s+is\s+outdated|no longer (?:true|accurate|current)|outdated info|remove\s+that\s+outdated\s+memory)\b",
         lowered,
     ):
         return MemoryLifecycleIntent("outdated", requires_explicit_confirmation=True)
     if re.search(
-        r"\b(?:that\s+(?:information|fact)\s+is\s+(?:incorrect|wrong)|update\s+(?:that|this)\s+fact)\b",
+        r"\b(?:that\s+(?:information|fact)\s+is\s+(?:incorrect|wrong)|update\s+(?:that|this|my)\s+(?:previous\s+)?(?:fact|preference|memory))\b",
         lowered,
     ) or re.match(r"^(?:actually|correction|please correct|update that)\b", lowered):
         return MemoryLifecycleIntent("correct", target=text, requires_explicit_confirmation=True)
