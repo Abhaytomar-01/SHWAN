@@ -61,6 +61,11 @@ V3_MEMORY_COLUMNS = {
     "tags": "TEXT",
 }
 
+V3_HISTORY_COLUMNS = {
+    "old_sensitivity": "TEXT",
+    "new_sensitivity": "TEXT",
+}
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -152,6 +157,7 @@ def apply_v3_schema(connection: sqlite3.Connection, *, request_id: str | None = 
 
     current_version = get_schema_version(connection)
     _add_missing_columns(cursor, "memories", V3_MEMORY_COLUMNS)
+    _add_missing_columns(cursor, "memory_history", V3_HISTORY_COLUMNS)
 
     # Conservative, explicitly documented backfill for legacy rows.
     # Never assigns confidence = 1.0 to legacy records.
@@ -166,6 +172,22 @@ def apply_v3_schema(connection: sqlite3.Connection, *, request_id: str | None = 
            OR confidence IS NULL
            OR sensitivity IS NULL
     """, (LEGACY_DEFAULT_CONFIDENCE,))
+
+    # Backfill history sensitivity ONLY from an existing parent row.
+    # Orphan history rows remain NULL so they fail closed on ordinary reads.
+    cursor.execute("""
+        UPDATE memory_history
+        SET old_sensitivity = COALESCE(
+                old_sensitivity,
+                (SELECT sensitivity FROM memories WHERE memories.id = memory_history.memory_id)
+            ),
+            new_sensitivity = COALESCE(
+                new_sensitivity,
+                (SELECT sensitivity FROM memories WHERE memories.id = memory_history.memory_id)
+            )
+        WHERE (old_sensitivity IS NULL OR new_sensitivity IS NULL)
+          AND EXISTS (SELECT 1 FROM memories WHERE memories.id = memory_history.memory_id)
+    """)
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS projects (

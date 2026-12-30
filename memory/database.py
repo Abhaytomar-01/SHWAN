@@ -388,24 +388,57 @@ def create_tables(connection, *, authorization=None):
 
 
 def _append_memory_history(cursor, memory_id, old_values, new_values, request_id):
-    cursor.execute("""
-        INSERT INTO memory_history (
-            memory_id, old_category, old_content, old_embedding,
-            new_category, new_content, new_embedding, old_memory_type,
-            old_subject, old_status, new_memory_type, new_subject,
-            new_status, old_attribute, old_value, old_source,
-            new_attribute, new_value, new_source, request_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, (memory_id, old_values["category"], old_values["content"],
-          old_values["embedding"], new_values["category"], new_values["content"],
-          new_values["embedding"], old_values["memory_type"], old_values["subject"],
-          old_values["status"], new_values["memory_type"], new_values["subject"],
-          new_values["status"], old_values["attribute"], old_values["value"],
-          old_values["source"], new_values["attribute"], new_values["value"],
-          new_values["source"], request_id))
+    hist_cols = {row[1] for row in cursor.execute("PRAGMA table_info(memory_history)")}
+    has_sens = "old_sensitivity" in hist_cols and "new_sensitivity" in hist_cols
+    if has_sens:
+        cursor.execute("""
+            INSERT INTO memory_history (
+                memory_id, old_category, old_content, old_embedding,
+                new_category, new_content, new_embedding, old_memory_type,
+                old_subject, old_status, new_memory_type, new_subject,
+                new_status, old_attribute, old_value, old_source,
+                new_attribute, new_value, new_source, request_id,
+                old_sensitivity, new_sensitivity
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (memory_id, old_values["category"], old_values["content"],
+              old_values["embedding"], new_values["category"], new_values["content"],
+              new_values["embedding"], old_values["memory_type"], old_values["subject"],
+              old_values["status"], new_values["memory_type"], new_values["subject"],
+              new_values["status"], old_values["attribute"], old_values["value"],
+              old_values["source"], new_values["attribute"], new_values["value"],
+              new_values["source"], request_id,
+              old_values.get("sensitivity"), new_values.get("sensitivity")))
+    else:
+        cursor.execute("""
+            INSERT INTO memory_history (
+                memory_id, old_category, old_content, old_embedding,
+                new_category, new_content, new_embedding, old_memory_type,
+                old_subject, old_status, new_memory_type, new_subject,
+                new_status, old_attribute, old_value, old_source,
+                new_attribute, new_value, new_source, request_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (memory_id, old_values["category"], old_values["content"],
+              old_values["embedding"], new_values["category"], new_values["content"],
+              new_values["embedding"], old_values["memory_type"], old_values["subject"],
+              old_values["status"], new_values["memory_type"], new_values["subject"],
+              new_values["status"], old_values["attribute"], old_values["value"],
+              old_values["source"], new_values["attribute"], new_values["value"],
+              new_values["source"], request_id))
 
 
 def _fetch_memory_snapshot(cursor, memory_id):
+    mem_cols = {row[1] for row in cursor.execute("PRAGMA table_info(memories)")}
+    has_sens = "sensitivity" in mem_cols
+    if has_sens:
+        row = cursor.execute("""
+            SELECT category, content, embedding, memory_type, subject, status,
+                   attribute, value, source, sensitivity
+            FROM memories WHERE id = ?
+        """, (memory_id,)).fetchone()
+        if row is None:
+            return None
+        return dict(zip(("category", "content", "embedding", "memory_type", "subject",
+                         "status", "attribute", "value", "source", "sensitivity"), row))
     row = cursor.execute("""
         SELECT category, content, embedding, memory_type, subject, status,
                attribute, value, source
@@ -663,6 +696,7 @@ def _resolve_sensitive_read_permission(
     *,
     scope="sensitive_memory_read_all",
     resource_id=None,
+    request_payload=None,
     expected_request_id=None,
     expected_policy_version=None,
 ):
@@ -670,7 +704,7 @@ def _resolve_sensitive_read_permission(
         return False
     if authorization is _PREVERIFIED_SENSITIVE_READ:
         return True
-    request = {"scope": scope}
+    request = request_payload if request_payload is not None else {"scope": scope}
     ok = consume_memory_write_grant(
         authorization,
         "read_sensitive_memory",
@@ -680,15 +714,18 @@ def _resolve_sensitive_read_permission(
         expected_policy_version=expected_policy_version,
     )
     if not ok:
-        record_security_event(
-            "sensitive_memory_read_denied",
-            operation="read_sensitive_memory",
-            request_id=getattr(authorization, "request_id", None),
-            grant_id=getattr(authorization, "grant_id", None),
-            decision="denied",
-            reason_code="invalid_expired_reused_or_mismatched_grant",
-            source=getattr(authorization, "source", "memory_database"),
-        )
+        try:
+            record_security_event(
+                "sensitive_memory_read_denied",
+                operation="read_sensitive_memory",
+                request_id=getattr(authorization, "request_id", None),
+                grant_id=getattr(authorization, "grant_id", None),
+                decision="denied",
+                reason_code="invalid_expired_reused_or_mismatched_grant",
+                source=getattr(authorization, "source", "memory_database"),
+            )
+        except Exception:
+            pass
         raise PermissionError(
             "A valid, single-use authorization grant is required to read sensitive memories."
         )
@@ -1177,15 +1214,62 @@ def update_memory_with_history(
 # MEMORY HISTORY RETRIEVAL
 # ==========================================
 
-def get_memory_history(memory_id):
+_SAFE_SENSITIVITY_VALUES = frozenset({"normal", "low"})
+
+
+def get_memory_history(
+    memory_id,
+    *,
+    sensitive_access_authorization=None,
+    expected_request_id=None,
+    expected_policy_version=None,
+):
+    mid = int(memory_id)
+    allow_sensitive = _resolve_sensitive_read_permission(
+        sensitive_access_authorization,
+        resource_id=mid,
+        request_payload={"memory_id": mid, "scope": "sensitive_memory_history_read"},
+        expected_request_id=expected_request_id,
+        expected_policy_version=expected_policy_version,
+    )
 
     connection = connect_db()
 
     try:
 
         cursor = connection.cursor()
+        mem_cols = _table_columns(connection, "memories")
+        hist_cols = _table_columns(connection, "memory_history")
+        has_mem_sens = "sensitivity" in mem_cols
+        has_hist_sens = "old_sensitivity" in hist_cols and "new_sensitivity" in hist_cols
 
-        cursor.execute("""
+        # Fail closed when sensitivity metadata exists in schema:
+        # missing/deleted/purged parent or non-normal/malformed parent sensitivity
+        # requires a valid single-use sensitive-history authorization grant.
+        if has_mem_sens and not allow_sensitive:
+            parent = cursor.execute(
+                "SELECT sensitivity FROM memories WHERE id = ?", (mid,)
+            ).fetchone()
+            if parent is None:
+                return []
+            parent_sens = parent[0]
+            if (
+                not isinstance(parent_sens, str)
+                or parent_sens.strip().casefold() not in _SAFE_SENSITIVITY_VALUES
+            ):
+                return []
+
+        sens_select = (
+            ", old_sensitivity, new_sensitivity" if has_hist_sens else ""
+        )
+        sens_where = (
+            " AND LOWER(COALESCE(old_sensitivity, '')) IN ('normal', 'low')"
+            " AND LOWER(COALESCE(new_sensitivity, '')) IN ('normal', 'low')"
+            if (has_hist_sens and not allow_sensitive)
+            else ""
+        )
+
+        cursor.execute(f"""
             SELECT
                 id,
                 memory_id,
@@ -1208,11 +1292,11 @@ def get_memory_history(memory_id):
                 new_attribute,
                 new_value,
                 new_source,
-                request_id
+                request_id{sens_select}
             FROM memory_history
-            WHERE memory_id = ?
+            WHERE memory_id = ?{sens_where}
             ORDER BY id DESC
-        """, (memory_id,))
+        """, (mid,))
 
         records = cursor.fetchall()
 
@@ -1223,9 +1307,7 @@ def get_memory_history(memory_id):
     history = []
 
     for record in records:
-
-        history.append({
-
+        entry = {
             "history_id": record[0],
             "memory_id": record[1],
             "old_category": decrypt_value(record[2]),
@@ -1250,8 +1332,11 @@ def get_memory_history(memory_id):
             "new_value": decrypt_value(record[19]),
             "new_source": decrypt_value(record[20]),
             "request_id": record[21]
-
-        })
+        }
+        if has_hist_sens:
+            entry["old_sensitivity"] = record[22]
+            entry["new_sensitivity"] = record[23]
+        history.append(entry)
 
     return history
 
@@ -2191,7 +2276,16 @@ def get_memory_links(
     target_id=None,
     relation_type=None,
     status="active",
+    sensitive_access_authorization=None,
+    expected_request_id=None,
+    expected_policy_version=None,
 ):
+    allow_sensitive = _resolve_sensitive_read_permission(
+        sensitive_access_authorization,
+        scope="sensitive_memory_read_all",
+        expected_request_id=expected_request_id,
+        expected_policy_version=expected_policy_version,
+    )
     connection = connect_db()
     try:
         if not _table_exists(connection, "memory_links"):
@@ -2215,6 +2309,30 @@ def get_memory_links(
         if relation_type is not None:
             clauses.append("relation_type = ?")
             params.append(relation_type)
+        if not allow_sensitive:
+            mem_cols = _table_columns(connection, "memories")
+            if "sensitivity" in mem_cols:
+                clauses.append(
+                    "NOT (source_type = 'memory' AND NOT EXISTS ("
+                    "SELECT 1 FROM memories m WHERE CAST(m.id AS TEXT) = memory_links.source_id "
+                    "AND LOWER(COALESCE(m.sensitivity, '')) IN ('normal', 'low')))"
+                )
+                clauses.append(
+                    "NOT (target_type = 'memory' AND NOT EXISTS ("
+                    "SELECT 1 FROM memories m WHERE CAST(m.id AS TEXT) = memory_links.target_id "
+                    "AND LOWER(COALESCE(m.sensitivity, '')) IN ('normal', 'low')))"
+                )
+            if _table_exists(connection, "episodes"):
+                clauses.append(
+                    "NOT (source_type = 'episode' AND NOT EXISTS ("
+                    "SELECT 1 FROM episodes e WHERE e.episode_id = memory_links.source_id "
+                    "AND LOWER(COALESCE(e.sensitivity, '')) IN ('normal', 'low')))"
+                )
+                clauses.append(
+                    "NOT (target_type = 'episode' AND NOT EXISTS ("
+                    "SELECT 1 FROM episodes e WHERE e.episode_id = memory_links.target_id "
+                    "AND LOWER(COALESCE(e.sensitivity, '')) IN ('normal', 'low')))"
+                )
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = connection.execute(
             f"SELECT link_id, source_type, source_id, target_type, target_id, "

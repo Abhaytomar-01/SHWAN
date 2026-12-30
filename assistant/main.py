@@ -1134,15 +1134,14 @@ def offer_task_episode_approval(proposal, *, source="typed"):
 
 
 def _episode_is_completed_success(episode):
-    """Strict outcome check: missing task_outcome NEVER defaults to success."""
-    ev_type = str(episode.get("event_type") or "").casefold()
-    prov = episode.get("provenance") or {}
-    raw_outcome = prov.get("task_outcome")
-    if ev_type == "task_outcome":
-        return str(raw_outcome or "unknown").casefold() == "success"
-    if raw_outcome is None:
-        return True
-    return str(raw_outcome).casefold() == "success"
+    """Strict outcome check via canonical classify_episode_outcome().
+
+    Missing/malformed metadata NEVER implies success, and milestones remain
+    distinct from completed tasks.
+    """
+    from memory.v2.episodes import classify_episode_outcome
+
+    return classify_episode_outcome(episode) == "success"
 
 
 def handle_memory_lifecycle(message, *, messages=None):
@@ -1308,17 +1307,25 @@ def handle_memory_lifecycle(message, *, messages=None):
 
     if intent.kind == "recall_completed":
         try:
-            eps = [
+            from memory.v2.episodes import classify_episode_outcome
+
+            raw_eps = [
                 e for e in get_episodes()
                 if e.get("event_type") in ("milestone", "task_outcome", "outcome")
                 and _is_non_sensitive_record(e)
-                and _episode_is_completed_success(e)
             ]
+            completed = [e for e in raw_eps if classify_episode_outcome(e) == "success"]
+            milestones = [e for e in raw_eps if classify_episode_outcome(e) == "milestone"]
         except Exception:
-            eps = []
-        if not eps:
+            completed, milestones = [], []
+        if not completed and not milestones:
             return "I don't have any saved completed-outcome episodes yet."
-        return "Completed items: " + "; ".join(e["summary"] for e in eps[:5])
+        parts = []
+        if completed:
+            parts.append("Completed tasks: " + "; ".join(e["summary"] for e in completed[:5]))
+        if milestones:
+            parts.append("Milestones (progress only): " + "; ".join(e["summary"] for e in milestones[:5]))
+        return " | ".join(parts)
 
     if intent.kind == "recall_project":
         lines, unified = get_unified_context_memories(message, limit=5)
@@ -1773,7 +1780,20 @@ def handle_memory_update(
 
 def display_memory_history(memory_id):
 
-    history = get_memory_history(memory_id)
+    def _entry_is_non_sensitive(entry):
+        if "old_sensitivity" not in entry and "new_sensitivity" not in entry:
+            return True
+        old_s = entry.get("old_sensitivity")
+        new_s = entry.get("new_sensitivity")
+        return (
+            isinstance(old_s, str) and old_s.strip().casefold() in ("normal", "low")
+            and isinstance(new_s, str) and new_s.strip().casefold() in ("normal", "low")
+        )
+
+    history = [
+        entry for entry in get_memory_history(memory_id)
+        if _entry_is_non_sensitive(entry)
+    ]
 
     if not history:
 

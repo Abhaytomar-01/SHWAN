@@ -108,21 +108,28 @@ def propose_episode_from_task(
 def record_approved_task_episode(
     proposal: EpisodeProposal,
     *,
-    episode_authorization,
-    task_link_authorization=None,
-    project_link_authorization=None,
+    authorization=None,
 ) -> dict[str, Any]:
-    """Persist an approved task episode and optional typed links via MemoryService.
+    """Persist an approved task episode and its task_run/project links atomically.
 
-    Each write requires its own single-use authorization grant.
+    Delegates exclusively to ``memory_service.save_episode_with_task_link()``,
+    the single authoritative atomic persistence mechanism.
     """
     from memory import service as memory_service
 
+    if authorization is None:
+        raise PermissionError(
+            "A valid single-use 'save_episode_with_links' authorization grant is required."
+        )
+    prov = proposal.provenance if isinstance(proposal.provenance, dict) else {}
+    actual_outcome = prov.get("task_outcome")
+    if proposal.event_type == "task_outcome" and not isinstance(actual_outcome, str):
+        actual_outcome = "unknown"
     validated = validate_episode_proposal(
         proposal,
-        actual_task_outcome=proposal.provenance.get("task_outcome"),
+        actual_task_outcome=actual_outcome,
     )
-    episode_id = memory_service.save_episode(
+    return memory_service.save_episode_with_task_link(
         validated.summary,
         validated.event_type,
         source=validated.source,
@@ -132,27 +139,5 @@ def record_approved_task_episode(
         task_run_id=validated.task_run_id,
         provenance=validated.provenance,
         dedup_key_basis=validated.dedup_key_basis,
-        authorization=episode_authorization,
+        authorization=authorization,
     )
-    result: dict[str, Any] = {"episode_id": episode_id, "links": []}
-    if task_link_authorization is not None and validated.task_run_id:
-        lid = memory_service.create_memory_link(
-            "episode", episode_id,
-            "task_run", validated.task_run_id,
-            "relates_to_task_run",
-            provenance={"task_run_id": validated.task_run_id},
-            confidence=validated.confidence,
-            authorization=task_link_authorization,
-        )
-        result["links"].append(lid)
-    if project_link_authorization is not None and validated.project_id:
-        lid = memory_service.create_memory_link(
-            "episode", episode_id,
-            "project", validated.project_id,
-            "relates_to_project",
-            provenance={"project_id": validated.project_id},
-            confidence=validated.confidence,
-            authorization=project_link_authorization,
-        )
-        result["links"].append(lid)
-    return result

@@ -127,3 +127,47 @@ def validate_episode_proposal(
         provenance=dict(proposal.provenance or {}),
         dedup_key_basis=basis,
     )
+
+
+_VALID_TASK_OUTCOMES = frozenset({
+    "success",
+    "failed",
+    "partial",
+    "unknown",
+    "requires_user_input",
+    "interrupted",
+    "cancelled",
+    "pending",
+})
+
+
+def classify_episode_outcome(episode: dict[str, Any]) -> str:
+    """Authoritative outcome classifier for persisted or proposed episodes.
+
+    Never infers ``"success"`` from missing or malformed metadata.
+    Milestones remain ``"milestone"`` rather than being conflated with
+    completed tasks.
+    """
+    if not isinstance(episode, dict):
+        return "unknown"
+    status = str(episode.get("status") or "").strip().casefold()
+    if status and status != "active":
+        return "inactive"
+    ev_type = str(episode.get("event_type") or "").strip().casefold()
+    prov = episode.get("provenance")
+    raw_outcome = prov.get("task_outcome") if isinstance(prov, dict) else None
+    normalized = (
+        raw_outcome.strip().casefold()
+        if isinstance(raw_outcome, str) and raw_outcome.strip()
+        else None
+    )
+
+    if ev_type == "milestone":
+        return "milestone"
+    if ev_type in ("task_outcome", "outcome"):
+        if normalized in _VALID_TASK_OUTCOMES:
+            return normalized
+        return "unknown"
+    if normalized in _VALID_TASK_OUTCOMES:
+        return normalized
+    return ev_type or "unknown"

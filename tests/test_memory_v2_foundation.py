@@ -439,33 +439,18 @@ class MemoryV2FoundationTests(unittest.TestCase):
         self.assertIsNotNone(prop)
         self.assertEqual(prop.task_run_id, "task_ok_1")
 
+        atomic_req = {**prop.to_request_dict(), "atomic_links": True}
         ep_res = record_approved_task_episode(
             prop,
-            episode_authorization=self._approve("save_episode", prop.to_request_dict()),
-            task_link_authorization=self._approve("create_memory_link", {
-                "source_type": "episode", "source_id": "IGNORED",
-                "target_type": "task_run", "target_id": "task_ok_1",
-                "relation_type": "relates_to_task_run",
-                "provenance": {"task_run_id": "task_ok_1"}, "confidence": prop.confidence,
-            }) if False else None,
+            authorization=self._approve("save_episode_with_links", atomic_req),
         )
         ep_id = ep_res["episode_id"]
-        # Link episode -> task_run & episode -> project using actual episode_id.
-        tlink_req = {
-            "source_type": "episode", "source_id": ep_id,
-            "target_type": "task_run", "target_id": "task_ok_1",
-            "relation_type": "relates_to_task_run",
-            "provenance": {"task_run_id": "task_ok_1"}, "confidence": prop.confidence,
-        }
-        memory_service.create_memory_link(
-            "episode", ep_id, "task_run", "task_ok_1", "relates_to_task_run",
-            provenance={"task_run_id": "task_ok_1"}, confidence=prop.confidence,
-            authorization=self._approve("create_memory_link", tlink_req),
-        )
+        # Link episode -> task_run & episode -> project already committed atomically!
+        self.assertGreaterEqual(len(ep_res["links"]), 2)
         # Re-proposing/saving after resume deduplicates to the exact same episode ID.
         ep_res2 = record_approved_task_episode(
             prop,
-            episode_authorization=self._approve("save_episode", prop.to_request_dict()),
+            authorization=self._approve("save_episode_with_links", atomic_req),
         )
         self.assertEqual(ep_res2["episode_id"], ep_id)
         self.assertEqual(len(memory_service.get_episodes(task_run_id="task_ok_1")), 1)

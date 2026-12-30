@@ -54,8 +54,41 @@ def get_memories_without_embeddings():
     return database.get_memories_without_embeddings()
 
 
-def get_memory_history(memory_id):
-    return database.get_memory_history(memory_id)
+def authorize_sensitive_history_read(
+    memory_id,
+    *,
+    request_id=None,
+    source="typed",
+    policy_version=None,
+):
+    """Request strong typed confirmation to read sensitive/orphan memory history."""
+    mid = int(memory_id)
+    request = {"memory_id": mid, "scope": "sensitive_memory_history_read"}
+    return request_memory_write_approval(
+        "read_sensitive_memory",
+        request,
+        f"Authorize reading sensitive history for memory {mid}?",
+        resource_id=mid,
+        request_id=request_id,
+        strong=True,
+        source=source,
+        policy_version=policy_version,
+    )
+
+
+def get_memory_history(
+    memory_id,
+    *,
+    sensitive_access_authorization=None,
+    expected_request_id=None,
+    expected_policy_version=None,
+):
+    return database.get_memory_history(
+        memory_id,
+        sensitive_access_authorization=sensitive_access_authorization,
+        expected_request_id=expected_request_id,
+        expected_policy_version=expected_policy_version,
+    )
 
 
 def authorize_user_write(operation, request, prompt, *, resource_id=None,
@@ -355,12 +388,25 @@ def purge_episode(episode_id, *, authorization):
         raise
 
 
-def get_memory_links(*, source_type=None, source_id=None, target_type=None,
-                     target_id=None, relation_type=None, status="active"):
+def get_memory_links(
+    *,
+    source_type=None,
+    source_id=None,
+    target_type=None,
+    target_id=None,
+    relation_type=None,
+    status="active",
+    sensitive_access_authorization=None,
+    expected_request_id=None,
+    expected_policy_version=None,
+):
     return database.get_memory_links(
         source_type=source_type, source_id=source_id,
         target_type=target_type, target_id=target_id,
         relation_type=relation_type, status=status,
+        sensitive_access_authorization=sensitive_access_authorization,
+        expected_request_id=expected_request_id,
+        expected_policy_version=expected_policy_version,
     )
 
 
@@ -460,7 +506,7 @@ def retrieve_memories_unified(
     if projects is None:
         projects = get_projects()
     if links is None:
-        links = get_memory_links()
+        links = get_memory_links(sensitive_access_authorization=internal_auth)
     return retrieve_unified(
         query,
         memories=memories,
