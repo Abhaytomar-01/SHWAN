@@ -873,12 +873,18 @@ def generate_local_memory_answer(question):
             "answer": None
         }
 
+    allowed_ids = {
+        record["id"]
+        for record in _filter_project_records(question, current_records())
+    }
+
     usable_memories = [
 
         memory
         for memory in memories
 
         if memory["category"] in RECALL_CATEGORIES
+        and memory["id"] in allowed_ids
 
     ]
 
@@ -967,33 +973,70 @@ def current_records():
     return records
 
 
+_PROJECT_GENERIC_WORDS = frozenset(
+    "about active all any building creating current developing doing got have "
+    "know list making project projects remember show status tell update working".split()
+)
+
+
+def _is_project_record(record):
+    return record.get("category") == "project" or record.get("memory_type") == "project"
+
+
+def _project_topic_tokens(question):
+    from memory.v2.normalization import STOPWORDS, tokens
+    return tokens(question) - STOPWORDS - _PROJECT_GENERIC_WORDS
+
+
+def _project_topic_matches(question, record):
+    from memory.v2.normalization import STOPWORDS, tokens
+    q_tokens = _project_topic_tokens(question)
+    target_tokens = tokens(" ".join((record.get("value") or "", record.get("subject") or ""))) - STOPWORDS
+    return bool(q_tokens and target_tokens and (q_tokens & target_tokens))
+
+
+def _query_targets_project(question):
+    return bool(re.search(
+        r"\b(?:project|projects|building|working on|developing|creating)\b",
+        question.casefold(),
+    ))
+
+
+def _filter_project_records(question, records):
+    """Deterministic cross-project isolation for both lexical and semantic paths."""
+    project_recs = [r for r in records if _is_project_record(r)]
+    if not project_recs:
+        return records
+    matched_ids = {r["id"] for r in project_recs if _project_topic_matches(question, r)}
+    if matched_ids:
+        return [
+            r for r in records
+            if not _is_project_record(r) or r["id"] in matched_ids
+        ]
+    # Generic "what projects am I working on?" query with no specific topic token.
+    if _query_targets_project(question) and not _project_topic_tokens(question):
+        return records
+    # Generic non-project query or query about a specific unmatched project:
+    # do not leak unrelated project records via fallback paths.
+    return [r for r in records if not _is_project_record(r)]
+
+
 def get_context_memories(question, limit=5):
     """A few relevant, current facts, only when the request is personal."""
 
     if not needs_personal_context(question):
         return []
 
+    records = current_records()
+    allowed_records = _filter_project_records(question, records)
+    allowed_ids = {r["id"] for r in allowed_records}
     found = []
 
     try:
-        candidates = [
-            result for result in retrieve(question, current_records(), limit)
-            if result.score >= 0.2
-        ]
-        # When the query matches a specific project by value, do not pull in
-        # unrelated project records solely via generic attribute_match.
-        matched_project = any(
-            result.fact.memory_type == "project" and "value_match" in result.reasons
-            for result in candidates
-        )
         found = [
             result.fact.content
-            for result in candidates
-            if not (
-                matched_project
-                and result.fact.memory_type == "project"
-                and "value_match" not in result.reasons
-            )
+            for result in retrieve(question, allowed_records, limit)
+            if result.score >= 0.2
         ]
     except Exception as error:
         print(f"[Memory lookup failed: {type(error).__name__}]")
@@ -1003,6 +1046,7 @@ def get_context_memories(question, limit=5):
             memory["content"]
             for memory in retrieve_relevant_memories(question, limit=limit)
             if memory["category"] in RECALL_CATEGORIES
+            and memory["id"] in allowed_ids
         ]
     except Exception as error:
         print(f"[Semantic lookup failed: {type(error).__name__}]")
@@ -1069,17 +1113,23 @@ def control_memories(message):
 rejected_proposals = set()
 
 
-def capture_memories(message, *, client=None):
+def capture_memories(message, *, client=None, allow_standalone_client=True):
     """Propose facts. Save or replace only what the user approves.
 
-    Returns True only if something was saved, so that a message with
-    rejected proposals still gets a normal reply.
+    Normal SHWAN turns pass ``core.ollama_client`` with
+    ``allow_standalone_client=False`` so model routing cannot be bypassed.
+    Standalone callers may omit ``client`` to use the local-only OllamaClient.
     """
 
     if not should_propose(message):
         return False
 
-    model_client = client if client is not None else OllamaClient(model=CHAT_MODEL)
+    if client is not None:
+        model_client = client
+    elif allow_standalone_client:
+        model_client = OllamaClient(model=CHAT_MODEL)
+    else:
+        return False
     try:
         facts = propose_facts(model_client, message)
     except Exception as error:
@@ -1167,6 +1217,10 @@ def answer_from_facts(question):
     except Exception as error:
         print(f"[Memory lookup failed: {type(error).__name__}]")
         return None
+
+    # Avoid cross-project leakage when the user asks about a specific project.
+    if matches and not re.search(r"\b(about me|remember about|know about me)\b", question.casefold()):
+        matches = _filter_project_records(question, matches)
 
     is_name_question = bool(re.fullmatch(
         r"\s*(?:what(?:'s| is) my name|who am i|do you (?:know|remember) my name)[?.!\s]*",
@@ -2057,7 +2111,11 @@ def _handle_message(core, messages, user_input, *, reply_language=None, source="
     # ------------------------------------------------------------------
     # Memory capture (approved facts)
     # ------------------------------------------------------------------
-    if capture_memories(user_input, client=getattr(core, "ollama_client", None)):
+    if capture_memories(
+        user_input,
+        client=getattr(core, "ollama_client", None),
+        allow_standalone_client=(core is None),
+    ):
         # capture_memories printed its own confirmation; still record history.
         messages.extend([
             {"role": "user", "content": user_input},

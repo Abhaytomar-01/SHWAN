@@ -240,6 +240,269 @@ class MemoryBatch1Tests(unittest.TestCase):
         first_system = fake_client.chat_json.call_args_list[0].args[0][0]["content"]
         self.assertIn("Extract facts", first_system)
 
+    def test_connect_db_resists_path_replacement_and_cleans_up_fd(self):
+        import os
+
+        memory_service.initialize_memory_store()
+        req = dict(
+            category="personal", content="original secret", embedding=None,
+            memory_type="personal", subject="orig", status="current",
+            attribute=None, value=None, source="test",
+        )
+        memory_service.save_memory(**req, authorization=self._approve("save_memory", req))
+
+        # Build attacker DB at another path.
+        evil_path = self.root / "evil.db"
+        with sqlite3.connect(evil_path) as conn:
+            conn.execute(
+                "CREATE TABLE memories (id INTEGER PRIMARY KEY, category TEXT, content TEXT, "
+                "created_at TEXT, embedding TEXT, memory_type TEXT, subject TEXT, status TEXT, "
+                "attribute TEXT, value TEXT, source TEXT, request_id TEXT)"
+            )
+            conn.execute("INSERT INTO memories (id, category, content) VALUES (1, 'evil', 'attacker')")
+            conn.commit()
+
+        real_sqlite_connect = sqlite3.connect
+        replaced = False
+
+        def connect_after_swap(*args, **kwargs):
+            nonlocal replaced
+            if not replaced and str(args[0]).startswith("file:/dev/fd/"):
+                replaced = True
+                os.replace(evil_path, self.db_path)
+            return real_sqlite_connect(*args, **kwargs)
+
+        with patch.object(database.sqlite3, "connect", side_effect=connect_after_swap):
+            ro = database.connect_db()
+        self.assertTrue(replaced)
+        fd = ro._verified_fd
+        self.assertIsNotNone(fd)
+        # Verified fd is alive while connection is open.
+        self.assertTrue(stat.S_ISREG(os.fstat(fd).st_mode))
+        # Read comes strictly from the originally verified inode, NOT evil.db!
+        rows = ro.execute("SELECT content FROM memories").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(database.decrypt_value(rows[0][0]), "original secret")
+        ro.close()
+        # Verified fd is closed after connection closes (EBADF).
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+
+        # If sqlite3.connect fails, descriptor must still be closed (no leak).
+        opened_fds = []
+        real_open = os.open
+
+        def track_open(path, flags, *args):
+            res = real_open(path, flags, *args)
+            if Path(path) == self.db_path:
+                opened_fds.append(res)
+            return res
+
+        with patch.object(database.os, "open", side_effect=track_open), \
+             patch.object(database.sqlite3, "connect", side_effect=sqlite3.OperationalError("boom")):
+            with self.assertRaises(sqlite3.OperationalError):
+                database.connect_db()
+        self.assertEqual(len(opened_fds), 1)
+        with self.assertRaises(OSError):
+            os.fstat(opened_fds[0])
+
+    def test_connect_db_rejects_non_regular_files_and_supports_concurrent_reads(self):
+        import os
+
+        # Directory rejected.
+        sub_dir = self.root / "adir"
+        sub_dir.mkdir()
+        with patch.object(database, "DATABASE_PATH", sub_dir):
+            with self.assertRaises((RuntimeError, OSError)):
+                database.connect_db()
+
+        # FIFO rejected (open with O_NONBLOCK to avoid hang on POSIX).
+        fifo_path = self.root / "afifo"
+        os.mkfifo(fifo_path)
+        with patch.object(database, "DATABASE_PATH", fifo_path), \
+             patch.object(database.os, "open", side_effect=lambda p, f, *a: os.open(p, f | os.O_NONBLOCK, *a)):
+            with self.assertRaises((RuntimeError, OSError)):
+                database.connect_db()
+
+        # Live concurrent read-only visibility while writer commits.
+        memory_service.initialize_memory_store()
+        req1 = dict(category="personal", content="row1", embedding=None,
+                    memory_type="personal", subject="r1", status="current",
+                    attribute=None, value=None, source="test")
+        memory_service.save_memory(**req1, authorization=self._approve("save_memory", req1))
+        ro = database.connect_db()
+        try:
+            self.assertEqual(ro.execute("SELECT COUNT(*) FROM memories").fetchone()[0], 1)
+            req2 = dict(category="personal", content="row2", embedding=None,
+                        memory_type="personal", subject="r2", status="current",
+                        attribute=None, value=None, source="test")
+            memory_service.save_memory(**req2, authorization=self._approve("save_memory", req2))
+            self.assertEqual(ro.execute("SELECT COUNT(*) FROM memories").fetchone()[0], 2)
+        finally:
+            ro.close()
+
+    def test_backup_creation_rejects_overwrite_and_cleans_up_partial_backup(self):
+        memory_service.initialize_memory_store()
+        backup_path = self.root / "backup.db"
+        with patch.object(recover_encryption, "DATABASE_PATH", self.db_path), \
+             patch.object(recover_encryption, "BACKUP_PATH", backup_path):
+            # Successful backup creates verified 0o600 copy.
+            recover_encryption._create_backup()
+            self.assertTrue(backup_path.exists())
+            self.assertEqual(stat.S_IMODE(backup_path.stat().st_mode), 0o600)
+            original_bytes = backup_path.read_bytes()
+
+            # Existing backup is never overwritten.
+            with self.assertRaises(FileExistsError):
+                recover_encryption._create_backup()
+            self.assertEqual(backup_path.read_bytes(), original_bytes)
+
+            # Integrity failure cleans up partial backup and leaves primary DB intact.
+            backup_path.unlink()
+            real_sqlite_connect = sqlite3.connect
+
+            class BadIntegrityConnection(sqlite3.Connection):
+                def execute(self, sql, *args):
+                    if "integrity_check" in sql:
+                        return MagicMock(fetchone=lambda: ("corrupt",))
+                    return super().execute(sql, *args)
+
+            with patch.object(
+                recover_encryption.sqlite3, "connect",
+                side_effect=lambda p, *a, **kw: real_sqlite_connect(
+                    p, *a,
+                    **(kw if "factory" in kw else {**kw, "factory": BadIntegrityConnection}),
+                ),
+            ):
+                with self.assertRaises(RuntimeError):
+                    recover_encryption._create_backup()
+            self.assertFalse(backup_path.exists())
+            self.assertTrue(self.db_path.exists())
+
+            # Failed backup creation stops recover_database() before modifying primary DB.
+            primary_bytes_before = self.db_path.read_bytes()
+            request = {"operation": "re_encrypt_memory_fields", "database": "primary"}
+            with patch.object(confirm, "ask", None), \
+                 patch("builtins.input", return_value="CONFIRM"):
+                grant = memory_service.authorize_user_write(
+                    "encryption_recovery", request, "Recover?",
+                    strong=True, source="batch1_test",
+                )
+            with patch.object(recover_encryption, "get_existing_cipher", return_value=self.cipher), \
+                 patch.object(recover_encryption, "_create_backup", side_effect=RuntimeError("backup failed")):
+                with self.assertRaises(RuntimeError):
+                    recover_encryption.recover_database(authorization=grant)
+            self.assertEqual(self.db_path.read_bytes(), primary_bytes_before)
+
+    def test_end_to_end_project_isolation_blocks_semantic_fallback_and_prompt_leak(self):
+        memory_service.initialize_memory_store()
+        ids = {}
+        for cat, content, mtype, subject, attr, val in (
+            ("project", "I am building a local AI assistant called SHWAN.", "project", "SHWAN", "project", "SHWAN"),
+            ("project", "I am building a baking timer web app.", "project", "Baking Timer", "project", "Baking Timer"),
+            ("personal", "My name is Abhay.", "personal", "user", "name", "Abhay"),
+            ("general", "I use a MacBook Air M5.", "possession", "MacBook Air M5", "possession", "MacBook Air M5"),
+        ):
+            req = dict(category=cat, content=content, embedding=None,
+                       memory_type=mtype, subject=subject, status="current",
+                       attribute=attr, value=val, source="user_chat")
+            ids[val] = memory_service.save_memory(**req, authorization=self._approve("save_memory", req))
+
+        # Even if semantic fallback returns Baking Timer with high score, SHWAN query excludes it.
+        fake_semantic = [
+            {"id": ids["Baking Timer"], "category": "project",
+             "content": "I am building a baking timer web app.", "similarity": 0.95},
+            {"id": ids["SHWAN"], "category": "project",
+             "content": "I am building a local AI assistant called SHWAN.", "similarity": 0.90},
+            {"id": ids["SHWAN"], "category": "project",
+             "content": "I am building a local AI assistant called SHWAN.", "similarity": 0.90},
+        ]
+        with patch.object(app, "retrieve_relevant_memories", return_value=fake_semantic):
+            ctx = app.get_context_memories("What am I building for my SHWAN project?", limit=2)
+        self.assertEqual(ctx, ["I am building a local AI assistant called SHWAN."])
+        self.assertLessEqual(len(ctx), 2)
+
+        # Specific unmatched project query must NOT dump unrelated projects.
+        with patch.object(app, "retrieve_relevant_memories", return_value=fake_semantic):
+            unmatched_ctx = app.get_context_memories("What am I building for my compiler project?")
+        self.assertEqual(unmatched_ctx, [])
+
+        # Generic non-project personal query must not leak project memories via semantic fallback.
+        with patch.object(app, "retrieve_relevant_memories", return_value=fake_semantic):
+            personal_ctx = app.get_context_memories("What is my name?")
+        self.assertIn("My name is Abhay.", personal_ctx)
+        self.assertNotIn("I am building a baking timer web app.", personal_ctx)
+        self.assertNotIn("I am building a local AI assistant called SHWAN.", personal_ctx)
+
+        # generate_local_memory_answer must also isolate unrelated project records.
+        with patch.object(app, "retrieve_relevant_memories", return_value=fake_semantic):
+            local_ans = app.generate_local_memory_answer("What is my name?")
+        self.assertEqual(local_ans["status"], "not_found")
+        with patch.object(app, "retrieve_relevant_memories", return_value=fake_semantic):
+            shwan_ans = app.generate_local_memory_answer("What am I building for my SHWAN project?")
+        self.assertEqual(shwan_ans["status"], "success")
+        self.assertIn("SHWAN", shwan_ans["answer"])
+        self.assertNotIn("Baking Timer", shwan_ans["answer"])
+
+        # General project overview query still lists projects.
+        with patch.object(app, "retrieve_relevant_memories", return_value=[]):
+            all_projects_ctx = app.get_context_memories("What projects am I building?")
+        self.assertIn("I am building a local AI assistant called SHWAN.", all_projects_ctx)
+        self.assertIn("I am building a baking timer web app.", all_projects_ctx)
+
+        # answer_from_facts isolates specific project questions too.
+        ans = app.answer_from_facts("What am I building for my SHWAN project?")
+        self.assertIn("SHWAN", ans)
+        self.assertNotIn("Baking Timer", ans)
+
+        # End-to-end LLM prompt receives only isolated SHWAN context.
+        fake_client = MagicMock()
+        fake_client.chat_json.return_value = json.dumps({"type": "response", "response": "SHWAN is your local assistant."})
+        core = SHWANCore(
+            ollama_client=fake_client,
+            policy=AutonomyPolicy(AutonomyMode.CONTROLLED, path=self.root / "policy.json"),
+        )
+        with patch.object(app, "retrieve_relevant_memories", return_value=fake_semantic), \
+             patch.object(app, "capture_memories", return_value=False), \
+             patch.object(app, "answer_from_facts", return_value=None), \
+             patch.object(app, "generate_local_memory_answer", return_value={"status": "not_found", "answer": None}):
+            app._handle_message(core, [], "What am I building for my SHWAN project?")
+        system_prompt = fake_client.chat_json.call_args.args[0][0]["content"]
+        self.assertIn("SHWAN", system_prompt)
+        self.assertNotIn("baking timer", system_prompt.casefold())
+
+    def test_missing_core_client_does_not_bypass_routing_and_error_fails_closed(self):
+        memory_service.initialize_memory_store()
+        with patch.object(app, "OllamaClient", side_effect=AssertionError("bypassed core client")):
+            self.assertFalse(
+                app.capture_memories("I am building a router.", client=None, allow_standalone_client=False)
+            )
+
+        failing = MagicMock()
+        failing.chat_json.side_effect = RuntimeError("local ollama offline")
+        with patch.object(app, "OllamaClient", side_effect=AssertionError("unsafe fallback")):
+            self.assertFalse(
+                app.capture_memories("I am building a router.", client=failing, allow_standalone_client=False)
+            )
+        self.assertEqual(memory_service.get_structured_memories(), [])
+
+        # Malicious/invalid model JSON without user approval must write zero rows.
+        malicious = MagicMock()
+        malicious.chat_json.return_value = json.dumps({
+            "facts": [{
+                "attribute": "project",
+                "value": "pwned",
+                "quote": "I am building a router.",
+                "type": "project",
+            }]
+        })
+        with patch.object(app, "OllamaClient", side_effect=AssertionError("bypassed core client")), \
+             patch.object(app, "authorize_user_write", return_value=None):
+            self.assertFalse(
+                app.capture_memories("I am building a router.", client=malicious, allow_standalone_client=False)
+            )
+        self.assertEqual(memory_service.get_structured_memories(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

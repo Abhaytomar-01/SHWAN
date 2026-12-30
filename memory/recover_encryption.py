@@ -7,6 +7,7 @@ import stat
 from pathlib import Path
 from cryptography.fernet import Fernet, InvalidToken
 from memory.authorization import request_memory_write_approval, consume_memory_write_grant
+from memory.database import connect_db_readonly
 from security.audit import record_security_event
 
 
@@ -109,34 +110,36 @@ def _create_backup():
 
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(BACKUP_PATH, flags, 0o600)
+    created_backup = True
     try:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            raise RuntimeError("Backup path is not a regular file.")
-        os.fchmod(descriptor, 0o600)
-    finally:
-        os.close(descriptor)
-    source = _open_secure_db(DATABASE_PATH)
-
-    try:
-        backup = _open_secure_db(BACKUP_PATH)
-
         try:
-            source.backup(backup)
-
-            result = backup.execute(
-                "PRAGMA integrity_check"
-            ).fetchone()[0]
-
-            if result != "ok":
-                raise RuntimeError(
-                    f"Backup integrity check failed: {result}"
-                )
-
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise RuntimeError("Backup path is not a regular file.")
+            os.fchmod(descriptor, 0o600)
         finally:
-            backup.close()
+            os.close(descriptor)
 
-    finally:
-        source.close()
+        source = connect_db_readonly(DATABASE_PATH)
+        try:
+            backup = _open_secure_db(BACKUP_PATH)
+            try:
+                source.backup(backup)
+                result = backup.execute("PRAGMA integrity_check").fetchone()[0]
+                if result != "ok":
+                    raise RuntimeError(
+                        f"Backup integrity check failed: {result}"
+                    )
+            finally:
+                backup.close()
+        finally:
+            source.close()
+    except Exception:
+        if created_backup:
+            try:
+                BACKUP_PATH.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
 
     print(f"Backup created and verified: {BACKUP_PATH}")
 

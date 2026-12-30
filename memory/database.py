@@ -7,7 +7,6 @@ import stat
 import threading
 
 from pathlib import Path
-from urllib.parse import quote
 from cryptography.fernet import Fernet, InvalidToken
 from memory.authorization import consume_memory_write_grant
 from security.audit import record_security_event
@@ -167,6 +166,43 @@ def is_valid_embedding(embedding_data):
 # DATABASE CONNECTION
 # ==========================================
 
+class _DescriptorReadOnlyConnection(sqlite3.Connection):
+    """sqlite3.Connection bound to an already-verified read-only file descriptor.
+
+    SQLite opens ``file:/dev/fd/<fd>?mode=ro`` so replacing the filesystem path
+    after verification cannot redirect reads to a different inode. The verified
+    descriptor stays open for the connection lifetime and is released on close
+    (with a finalizer fallback to avoid descriptor leaks).
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._verified_fd = None
+        self._fd_lock = threading.Lock()
+
+    def _attach_verified_fd(self, fd: int) -> None:
+        self._verified_fd = fd
+
+    def _release_verified_fd(self) -> None:
+        with self._fd_lock:
+            fd = self._verified_fd
+            self._verified_fd = None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            self._release_verified_fd()
+
+    def __del__(self):
+        self._release_verified_fd()
+
+
 def _verify_safe_db_path(db_path: Path, *, allow_create: bool = False) -> Path:
     parent = db_path.parent
     if parent.is_symlink():
@@ -178,45 +214,63 @@ def _verify_safe_db_path(db_path: Path, *, allow_create: bool = False) -> Path:
     return db_path
 
 
-def connect_db():
-    """Return a read-only connection with symlink and regular-file checks."""
-    db_path = _verify_safe_db_path(Path(DATABASE_PATH), allow_create=False)
+def connect_db_readonly(db_path: str | Path) -> _DescriptorReadOnlyConnection:
+    """Open ``db_path`` read-only via a verified file descriptor (/dev/fd)."""
+    path = _verify_safe_db_path(Path(db_path), allow_create=False)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(db_path, flags)
+    descriptor = os.open(path, flags)
     try:
         file_stat = os.fstat(descriptor)
         if not stat.S_ISREG(file_stat.st_mode):
             raise RuntimeError("Memory database path is not a regular file.")
+        connection = sqlite3.connect(
+            f"file:/dev/fd/{descriptor}?mode=ro",
+            uri=True,
+            factory=_DescriptorReadOnlyConnection,
+        )
+    except Exception:
+        os.close(descriptor)
+        raise
+    connection._attach_verified_fd(descriptor)
+    return connection
+
+
+def connect_db():
+    """Return a descriptor-backed read-only connection for consumers."""
+    return connect_db_readonly(DATABASE_PATH)
+
+
+def _connect_db():
+    """Internal writable connection; write APIs validate grants before using it.
+
+    Note: macOS /dev/fd does not support writable SQLite journal/sidecar files,
+    so writable opens enforce non-symlink parent/target, O_NOFOLLOW, regular-file
+    checks, 0o600 permissions, and immediate post-open inode verification.
+    """
+    db_path = _verify_safe_db_path(Path(DATABASE_PATH), allow_create=True)
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(db_path, flags, 0o600)
+    try:
+        file_stat = os.fstat(descriptor)
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise RuntimeError("Memory database path is not a regular file.")
+        os.fchmod(descriptor, 0o600)
         expected_inode = (file_stat.st_dev, file_stat.st_ino)
     finally:
         os.close(descriptor)
-
-    uri_path = quote(str(db_path.absolute()))
-    connection = sqlite3.connect(f"file:{uri_path}?mode=ro", uri=True)
+    connection = sqlite3.connect(db_path)
     try:
         after_stat = os.lstat(db_path)
-        if stat.S_ISLNK(after_stat.st_mode) or not stat.S_ISREG(after_stat.st_mode):
-            raise RuntimeError("Memory database path changed during open.")
-        if (after_stat.st_dev, after_stat.st_ino) != expected_inode:
+        if (
+            stat.S_ISLNK(after_stat.st_mode)
+            or not stat.S_ISREG(after_stat.st_mode)
+            or (after_stat.st_dev, after_stat.st_ino) != expected_inode
+        ):
             raise RuntimeError("Memory database path was replaced during open.")
     except Exception:
         connection.close()
         raise
     return connection
-
-
-def _connect_db():
-    """Internal writable connection; write APIs validate grants before using it."""
-    db_path = _verify_safe_db_path(Path(DATABASE_PATH), allow_create=True)
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(db_path, flags, 0o600)
-    try:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            raise RuntimeError("Memory database path is not a regular file.")
-        os.fchmod(descriptor, 0o600)
-    finally:
-        os.close(descriptor)
-    return sqlite3.connect(db_path)
 
 
 def _require_write_authorization(authorization, operation, request):
