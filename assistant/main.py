@@ -878,10 +878,7 @@ def generate_local_memory_answer(question):
         memory
         for memory in memories
 
-        if memory["category"] in (
-            "personal",
-            "general"
-        )
+        if memory["category"] in RECALL_CATEGORIES
 
     ]
 
@@ -949,13 +946,16 @@ def needs_personal_context(question):
     ))
 
 
+RECALL_CATEGORIES = ("personal", "general", "project")
+
+
 def current_records():
     """Current memories, with attribute and value filled in for older ones."""
 
     records = []
 
     for record in get_structured_memories():
-        if not is_current(record) or record["category"] not in ("personal", "general"):
+        if not is_current(record) or record["category"] not in RECALL_CATEGORIES:
             continue
         if not record.get("attribute"):
             facts = extract_facts(record["content"] or "")
@@ -976,10 +976,24 @@ def get_context_memories(question, limit=5):
     found = []
 
     try:
+        candidates = [
+            result for result in retrieve(question, current_records(), limit)
+            if result.score >= 0.2
+        ]
+        # When the query matches a specific project by value, do not pull in
+        # unrelated project records solely via generic attribute_match.
+        matched_project = any(
+            result.fact.memory_type == "project" and "value_match" in result.reasons
+            for result in candidates
+        )
         found = [
             result.fact.content
-            for result in retrieve(question, current_records(), limit)
-            if result.score >= 0.2
+            for result in candidates
+            if not (
+                matched_project
+                and result.fact.memory_type == "project"
+                and "value_match" not in result.reasons
+            )
         ]
     except Exception as error:
         print(f"[Memory lookup failed: {type(error).__name__}]")
@@ -988,7 +1002,7 @@ def get_context_memories(question, limit=5):
         found += [
             memory["content"]
             for memory in retrieve_relevant_memories(question, limit=limit)
-            if memory["category"] in ("personal", "general")
+            if memory["category"] in RECALL_CATEGORIES
         ]
     except Exception as error:
         print(f"[Semantic lookup failed: {type(error).__name__}]")
@@ -1055,7 +1069,7 @@ def control_memories(message):
 rejected_proposals = set()
 
 
-def capture_memories(message):
+def capture_memories(message, *, client=None):
     """Propose facts. Save or replace only what the user approves.
 
     Returns True only if something was saved, so that a message with
@@ -1065,8 +1079,9 @@ def capture_memories(message):
     if not should_propose(message):
         return False
 
+    model_client = client if client is not None else OllamaClient(model=CHAT_MODEL)
     try:
-        facts = propose_facts(OllamaClient(model=CHAT_MODEL), message)
+        facts = propose_facts(model_client, message)
     except Exception as error:
         print(f"[Memory proposal failed: {type(error).__name__}]")
         return False
@@ -2042,7 +2057,7 @@ def _handle_message(core, messages, user_input, *, reply_language=None, source="
     # ------------------------------------------------------------------
     # Memory capture (approved facts)
     # ------------------------------------------------------------------
-    if capture_memories(user_input):
+    if capture_memories(user_input, client=getattr(core, "ollama_client", None)):
         # capture_memories printed its own confirmation; still record history.
         messages.extend([
             {"role": "user", "content": user_input},

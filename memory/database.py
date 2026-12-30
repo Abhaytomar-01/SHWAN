@@ -3,6 +3,8 @@ import sqlite3
 import json
 import keyring
 import os
+import stat
+import threading
 
 from pathlib import Path
 from urllib.parse import quote
@@ -23,6 +25,10 @@ KEYCHAIN_ACCOUNT = "memory-encryption-key"
 MAX_ENCRYPTION_LAYERS = 20
 
 _cipher = None
+_cipher_lock = threading.RLock()
+
+# Sentinel distinguishing an omitted optional update field from an explicit None.
+UNSET = object()
 
 
 # ==========================================
@@ -36,20 +42,23 @@ def get_cipher():
     if _cipher is not None:
         return _cipher
 
-    key = keyring.get_password(
-        KEYCHAIN_SERVICE,
-        KEYCHAIN_ACCOUNT
-    )
+    with _cipher_lock:
+        if _cipher is not None:
+            return _cipher
 
-    if key is None:
-        raise RuntimeError(
-            "SHWAN encryption key not found in macOS Keychain. "
-            "No replacement key will be generated automatically."
+        key = keyring.get_password(
+            KEYCHAIN_SERVICE,
+            KEYCHAIN_ACCOUNT
         )
 
-    _cipher = Fernet(key.encode("utf-8"))
+        if key is None:
+            raise RuntimeError(
+                "SHWAN encryption key not found in macOS Keychain. "
+                "No replacement key will be generated automatically."
+            )
 
-    return _cipher
+        _cipher = Fernet(key.encode("utf-8"))
+        return _cipher
 
 
 def _decrypt_all_layers(value):
@@ -158,21 +167,56 @@ def is_valid_embedding(embedding_data):
 # DATABASE CONNECTION
 # ==========================================
 
+def _verify_safe_db_path(db_path: Path, *, allow_create: bool = False) -> Path:
+    parent = db_path.parent
+    if parent.is_symlink():
+        raise RuntimeError("Memory database parent directory must not be a symlink.")
+    if db_path.is_symlink():
+        raise RuntimeError("Memory database path must not be a symlink.")
+    if not allow_create and not db_path.exists():
+        raise FileNotFoundError(db_path)
+    return db_path
+
+
 def connect_db():
-    """Return a read-only connection for consumers outside the memory store."""
-    path = quote(str(Path(DATABASE_PATH).resolve()))
-    return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    """Return a read-only connection with symlink and regular-file checks."""
+    db_path = _verify_safe_db_path(Path(DATABASE_PATH), allow_create=False)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(db_path, flags)
+    try:
+        file_stat = os.fstat(descriptor)
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise RuntimeError("Memory database path is not a regular file.")
+        expected_inode = (file_stat.st_dev, file_stat.st_ino)
+    finally:
+        os.close(descriptor)
+
+    uri_path = quote(str(db_path.absolute()))
+    connection = sqlite3.connect(f"file:{uri_path}?mode=ro", uri=True)
+    try:
+        after_stat = os.lstat(db_path)
+        if stat.S_ISLNK(after_stat.st_mode) or not stat.S_ISREG(after_stat.st_mode):
+            raise RuntimeError("Memory database path changed during open.")
+        if (after_stat.st_dev, after_stat.st_ino) != expected_inode:
+            raise RuntimeError("Memory database path was replaced during open.")
+    except Exception:
+        connection.close()
+        raise
+    return connection
 
 
 def _connect_db():
     """Internal writable connection; write APIs validate grants before using it."""
+    db_path = _verify_safe_db_path(Path(DATABASE_PATH), allow_create=True)
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(DATABASE_PATH, flags, 0o600)
+    descriptor = os.open(db_path, flags, 0o600)
     try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise RuntimeError("Memory database path is not a regular file.")
         os.fchmod(descriptor, 0o600)
     finally:
         os.close(descriptor)
-    return sqlite3.connect(DATABASE_PATH)
+    return sqlite3.connect(db_path)
 
 
 def _require_write_authorization(authorization, operation, request):
@@ -812,14 +856,30 @@ def update_memory_with_history(
     subject=None,
     status=None,
     *,
+    attribute=UNSET,
+    value=UNSET,
+    source=UNSET,
     authorization=None
 ):
 
+    request = dict(
+        memory_id=memory_id,
+        new_category=new_category,
+        new_content=new_content,
+        new_embedding=new_embedding,
+        memory_type=memory_type,
+        subject=subject,
+        status=status,
+    )
+    if attribute is not UNSET:
+        request["attribute"] = attribute
+    if value is not UNSET:
+        request["value"] = value
+    if source is not UNSET:
+        request["source"] = source
+
     _require_write_authorization(
-        authorization, "update_memory_with_history",
-        dict(memory_id=memory_id, new_category=new_category,
-             new_content=new_content, new_embedding=new_embedding,
-             memory_type=memory_type, subject=subject, status=status),
+        authorization, "update_memory_with_history", request,
     )
 
     connection = _connect_db()
@@ -844,11 +904,29 @@ def update_memory_with_history(
         encrypted_new_type = encrypt_value(memory_type)
         encrypted_new_subject = encrypt_value(subject)
         encrypted_new_status = encrypt_value(status)
+
+        encrypted_new_attribute = (
+            old_values["attribute"] if attribute is UNSET else encrypt_value(attribute)
+        )
+        encrypted_new_value = (
+            old_values["value"] if value is UNSET else encrypt_value(value)
+        )
+        encrypted_new_source = (
+            old_values["source"] if source is UNSET else encrypt_value(source)
+        )
+
         new_values = dict(old_values)
-        new_values.update(category=encrypted_new_category, content=encrypted_new_content,
-                          embedding=encrypted_new_embedding,
-                          memory_type=encrypted_new_type, subject=encrypted_new_subject,
-                          status=encrypted_new_status, attribute=None, value=None)
+        new_values.update(
+            category=encrypted_new_category,
+            content=encrypted_new_content,
+            embedding=encrypted_new_embedding,
+            memory_type=encrypted_new_type,
+            subject=encrypted_new_subject,
+            status=encrypted_new_status,
+            attribute=encrypted_new_attribute,
+            value=encrypted_new_value,
+            source=encrypted_new_source,
+        )
         _append_memory_history(cursor, memory_id, old_values, new_values,
                                authorization.request_id)
 
@@ -860,8 +938,9 @@ def update_memory_with_history(
                 memory_type = ?,
                 subject = ?,
                 status = ?,
-                attribute = NULL,
-                value = NULL
+                attribute = ?,
+                value = ?,
+                source = ?
             WHERE id = ?
         """, (
             encrypted_new_category,
@@ -870,6 +949,9 @@ def update_memory_with_history(
             encrypted_new_type,
             encrypted_new_subject,
             encrypted_new_status,
+            encrypted_new_attribute,
+            encrypted_new_value,
+            encrypted_new_source,
             memory_id
         ))
 

@@ -1,6 +1,7 @@
 """Trusted memory-service boundary for reads and authorized writes."""
 
 from memory import database
+from memory.database import UNSET
 from memory.authorization import (
     MemoryWriteGrant,
     request_memory_write_approval, request_memory_maintenance_grant,
@@ -122,12 +123,14 @@ def update_memory_embedding(memory_id, embedding, *, authorization):
 
 def update_memory_with_history(memory_id, new_category, new_content, new_embedding,
                                memory_type=None, subject=None, status=None, *,
+                               attribute=UNSET, value=UNSET, source=UNSET,
                                authorization):
     _require_grant(authorization, "update_memory_with_history")
     try:
         return database.update_memory_with_history(
             memory_id, new_category, new_content, new_embedding, memory_type,
-            subject, status, authorization=authorization,
+            subject, status, attribute=attribute, value=value, source=source,
+            authorization=authorization,
         )
     except Exception:
         _failed(authorization, "update_memory_with_history")

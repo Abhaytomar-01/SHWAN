@@ -2,6 +2,7 @@
 import sqlite3
 import keyring
 import os
+import stat
 
 from pathlib import Path
 from cryptography.fernet import Fernet, InvalidToken
@@ -65,20 +66,59 @@ def decrypt_all_layers(value, cipher):
     return value, layers
 
 
+def _open_secure_db(path: Path) -> sqlite3.Connection:
+    parent = path.parent
+    if parent.is_symlink():
+        raise RuntimeError("Database parent directory must not be a symlink.")
+    if path.is_symlink():
+        raise RuntimeError("Database path must not be a symlink.")
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    try:
+        file_stat = os.fstat(descriptor)
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise RuntimeError("Database path is not a regular file.")
+        os.fchmod(descriptor, 0o600)
+        expected_inode = (file_stat.st_dev, file_stat.st_ino)
+    finally:
+        os.close(descriptor)
+    connection = sqlite3.connect(path)
+    try:
+        after_stat = os.lstat(path)
+        if (
+            stat.S_ISLNK(after_stat.st_mode)
+            or not stat.S_ISREG(after_stat.st_mode)
+            or (after_stat.st_dev, after_stat.st_ino) != expected_inode
+        ):
+            raise RuntimeError("Database path changed during open.")
+    except Exception:
+        connection.close()
+        raise
+    return connection
+
+
 def _create_backup():
 
-    if BACKUP_PATH.exists():
+    if BACKUP_PATH.parent.is_symlink():
+        raise RuntimeError("Backup parent directory must not be a symlink.")
+    if BACKUP_PATH.exists() or BACKUP_PATH.is_symlink():
         raise FileExistsError(
             f"Backup already exists: {BACKUP_PATH}\n"
             "Do not overwrite it. Rename it or choose another backup name."
         )
 
-    descriptor = os.open(BACKUP_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    os.close(descriptor)
-    source = sqlite3.connect(DATABASE_PATH)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(BACKUP_PATH, flags, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise RuntimeError("Backup path is not a regular file.")
+        os.fchmod(descriptor, 0o600)
+    finally:
+        os.close(descriptor)
+    source = _open_secure_db(DATABASE_PATH)
 
     try:
-        backup = sqlite3.connect(BACKUP_PATH)
+        backup = _open_secure_db(BACKUP_PATH)
 
         try:
             source.backup(backup)
@@ -122,7 +162,7 @@ def recover_database(*, authorization=None):
     # Create a verified backup before modifying anything.
     _create_backup()
 
-    connection = sqlite3.connect(DATABASE_PATH)
+    connection = _open_secure_db(DATABASE_PATH)
 
     try:
 

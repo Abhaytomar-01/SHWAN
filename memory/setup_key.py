@@ -1,5 +1,6 @@
 """First-time setup: python -m memory.setup_key"""
 
+import sqlite3
 import keyring
 from cryptography.fernet import Fernet
 
