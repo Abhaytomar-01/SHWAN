@@ -2,18 +2,13 @@
 """Read-only preview for the SHWAN Memory Engine v2 migration."""
 
 import json
-import sqlite3
-from pathlib import Path
-from urllib.parse import quote
 
 from memory import database
 from memory.v2.migration import build_cleanup_plan
 
 
 def load_records_read_only():
-    db_path = Path(database.DATABASE_PATH).resolve()
-    uri = f"file:{quote(str(db_path))}?mode=ro"
-    connection = sqlite3.connect(uri, uri=True)
+    connection = database.connect_db()
 
     try:
         cursor = connection.cursor()

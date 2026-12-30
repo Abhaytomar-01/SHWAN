@@ -32,6 +32,7 @@ class IntelligenceResult:
     execution_records: list[dict] = field(default_factory=list)
     task_id: str | None = None
     outcome: str = ""
+    episode_proposal: Any = None
 
 
 # ---------------------------------------------------------------------------
@@ -410,9 +411,18 @@ class IntelligenceEngine:
             task.original_objective, None, report, reply_language=reply_language
         )
 
+    def _build_episode_proposal(self, report):
+        """Derive a grounded, unpersisted episode proposal from authoritative report state."""
+        try:
+            from memory.v2.task_bridge import propose_episode_from_task
+            return propose_episode_from_task(report.task, report.outcome)
+        except Exception:
+            return None
+
     def _result_from_report(self, user_input, plan, report, *, reply_language=None) -> IntelligenceResult:
         records = report.records
         outcome = report.outcome
+        episode_proposal = self._build_episode_proposal(report)
 
         if any(r.get("status") == ExecutionStatus.AUDIT_FAILURE.value for r in records):
             message = _STATUS_OVERRIDES[ExecutionStatus.AUDIT_FAILURE.value]
@@ -424,6 +434,7 @@ class IntelligenceEngine:
                 execution_records=records,
                 task_id=report.task.task_id,
                 outcome=OutcomeStatus.REQUIRES_USER_INPUT.value,
+                episode_proposal=None,
             )
 
         if outcome == OutcomeStatus.REQUIRES_USER_INPUT:
@@ -435,6 +446,7 @@ class IntelligenceEngine:
                 execution_records=records,
                 task_id=report.task.task_id,
                 outcome=outcome.value,
+                episode_proposal=None,
             )
 
         if _any_not_approved(records) or _all_records_failed(records):
@@ -442,6 +454,7 @@ class IntelligenceEngine:
             return IntelligenceResult(
                 False, message, "tool_plan", plan, records,
                 task_id=report.task.task_id, outcome=outcome.value,
+                episode_proposal=None if _any_not_approved(records) else episode_proposal,
             )
 
         if outcome == OutcomeStatus.UNKNOWN:
@@ -453,6 +466,7 @@ class IntelligenceEngine:
             return IntelligenceResult(
                 False, message, "tool_plan", plan, records,
                 task_id=report.task.task_id, outcome=outcome.value,
+                episode_proposal=None,
             )
 
         all_success = outcome == OutcomeStatus.SUCCESS
@@ -473,4 +487,5 @@ class IntelligenceEngine:
         return IntelligenceResult(
             all_success, message, "tool_plan", plan, records,
             task_id=report.task.task_id, outcome=outcome.value,
+            episode_proposal=episode_proposal,
         )

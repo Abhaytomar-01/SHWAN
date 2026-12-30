@@ -1,9 +1,11 @@
 """Deterministic hybrid retrieval over already-decrypted in-memory records."""
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import hashlib
 import re
 from typing import Any
 
+from security.audit import record_security_event
 from .control import is_current
 from .models import MemoryFact, RetrievalResult
 from .importance import importance_score
@@ -152,10 +154,59 @@ def _recency_bonus(timestamp: str | None, now: datetime) -> float:
     return 0.0
 
 
-def _sensitivity_allowed(level: str, *, include_sensitive: bool) -> bool:
+def sensitive_query_request(query: str, *, scope: str = "sensitive_memory_read") -> dict[str, str]:
+    """Canonical grant-binding payload for sensitive memory reads (no raw query stored)."""
+    digest = hashlib.sha256(normalize_text(query or "").encode("utf-8")).hexdigest()
+    return {"query_hash": digest, "scope": scope}
+
+
+def _consume_sensitive_read_grant(grant, query: str) -> bool:
+    """Validate a genuine, single-use, query-bound AuthorizationGrant for sensitive reads.
+
+    Booleans, arbitrary objects, wrong-scope, wrong-query, expired, or reused
+    grants are strictly rejected. Never logs raw query or memory content.
+    """
+    from memory.authorization import MemoryWriteGrant, consume_memory_write_grant
+
+    if not isinstance(grant, MemoryWriteGrant):
+        record_security_event(
+            "sensitive_memory_read_denied",
+            operation="read_sensitive_memory",
+            decision="denied",
+            reason_code="non_grant_authorization",
+            source="memory_retrieval",
+        )
+        return False
+    request = sensitive_query_request(query)
+    ok = consume_memory_write_grant(
+        grant, "read_sensitive_memory", request, resource_id=None
+    )
+    if ok:
+        record_security_event(
+            "sensitive_memory_read_granted",
+            operation="read_sensitive_memory",
+            request_id=grant.request_id,
+            grant_id=grant.grant_id,
+            decision="approved",
+            source=grant.source,
+        )
+    else:
+        record_security_event(
+            "sensitive_memory_read_denied",
+            operation="read_sensitive_memory",
+            request_id=grant.request_id,
+            grant_id=grant.grant_id,
+            decision="denied",
+            reason_code="invalid_expired_reused_or_mismatched_grant",
+            source=grant.source,
+        )
+    return ok
+
+
+def _sensitivity_allowed(level: str, *, sensitive_authorized: bool) -> bool:
     norm = (level or "normal").strip().casefold()
     if norm in _SENSITIVE_LEVELS:
-        return bool(include_sensitive)
+        return sensitive_authorized
     return True
 
 
@@ -174,12 +225,26 @@ def retrieve_unified(
     links: list[dict] | tuple[dict, ...] = (),
     semantic_scores: dict[tuple[str, str], float] | None = None,
     active_project_id: str | None = None,
-    include_sensitive: bool = False,
+    sensitive_access_authorization=None,
     limit: int = 5,
     min_score: float = 0.2,
     now: datetime | None = None,
 ) -> UnifiedRetrievalResult:
-    """Project-aware, sensitivity-gated retrieval across memories, episodes, and projects."""
+    """Project-aware, capability-gated retrieval across memories, episodes, and projects.
+
+    Sensitive/restricted items are ALWAYS excluded unless the caller supplies a
+    genuine, single-use, query-bound ``AuthorizationGrant`` for
+    ``read_sensitive_memory``. Booleans and invalid grants raise
+    ``PermissionError`` (fail-closed) without revealing protected records.
+    """
+    sensitive_authorized = False
+    if sensitive_access_authorization is not None:
+        if not _consume_sensitive_read_grant(sensitive_access_authorization, query):
+            raise PermissionError(
+                "A valid, single-use authorization grant is required to read sensitive memories."
+            )
+        sensitive_authorized = True
+
     q_norm = normalize_text(query or "")
     if not q_norm or limit <= 0:
         return UnifiedRetrievalResult()
@@ -257,7 +322,7 @@ def retrieve_unified(
                   is_project_item: bool = False, legacy_id=None) -> None:
         if not text.strip():
             return
-        if not _sensitivity_allowed(sensitivity, include_sensitive=include_sensitive):
+        if not _sensitivity_allowed(sensitivity, sensitive_authorized=sensitive_authorized):
             return
         if not _project_ok(proj_id, is_project_item, legacy_id=legacy_id):
             return

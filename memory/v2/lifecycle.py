@@ -32,16 +32,24 @@ def classify_lifecycle_intent(message: str) -> MemoryLifecycleIntent | None:
         re.IGNORECASE,
     )
     if m:
+        target = m.group(1).strip()
+        if target.casefold() in ("this", "that", "it", "this project", "that project", "project"):
+            return MemoryLifecycleIntent(
+                "forget_ambiguous",
+                target="",
+                requires_explicit_confirmation=True,
+                is_broad_delete=True,
+            )
         return MemoryLifecycleIntent(
             "forget_project",
-            target=m.group(1).strip(),
+            target=target,
             requires_explicit_confirmation=True,
             is_broad_delete=True,
         )
 
     # Ambiguous bare forget ("forget it", "forget that", "forget everything").
     if re.fullmatch(
-        r"(?:please\s+)?forget\s+(?:it|this|that|everything|all|my project)[.!]*\s*",
+        r"(?:please\s+)?forget\s+(?:it|this|that|everything|all|my project|this project|that project)[.!]*\s*",
         text,
         re.IGNORECASE,
     ):
@@ -50,6 +58,22 @@ def classify_lifecycle_intent(message: str) -> MemoryLifecycleIntent | None:
             target="",
             requires_explicit_confirmation=True,
             is_broad_delete=True,
+        )
+
+    # Explicit soft-delete / archive request (preserves history).
+    m = re.fullmatch(
+        r"(?:please\s+)?(?:soft[\s-]delete|archive)\s+"
+        r"(?:the\s+memory\s+(?:about\s+)?|the\s+fact\s+(?:about\s+)?|that\s+|about\s+)?(.+?)[.!]*\s*",
+        text,
+        re.IGNORECASE,
+    )
+    if m:
+        cleaned = re.sub(r"^(?:the\s+)?(?:memory|fact)\s+(?:about\s+)?", "", m.group(1).strip(), flags=re.IGNORECASE)
+        return MemoryLifecycleIntent(
+            "soft_delete",
+            target=cleaned.strip(),
+            requires_explicit_confirmation=True,
+            is_broad_delete=False,
         )
 
     # Specific single-item forget.
@@ -67,18 +91,31 @@ def classify_lifecycle_intent(message: str) -> MemoryLifecycleIntent | None:
         )
 
     # Outdated / correction markers.
-    if re.search(r"\b(?:that(?:'s| is)?\s+outdated|no longer (?:true|accurate|current)|outdated info)\b", lowered):
+    if re.search(
+        r"\b(?:that(?:'s| is)?\s+outdated|this\s+is\s+outdated|no longer (?:true|accurate|current)|outdated info)\b",
+        lowered,
+    ):
         return MemoryLifecycleIntent("outdated", requires_explicit_confirmation=True)
-    if re.match(r"^(?:actually|correction|please correct|update that)\b", lowered):
+    if re.search(
+        r"\b(?:that\s+(?:information|fact)\s+is\s+(?:incorrect|wrong)|update\s+(?:that|this)\s+fact)\b",
+        lowered,
+    ) or re.match(r"^(?:actually|correction|please correct|update that)\b", lowered):
         return MemoryLifecycleIntent("correct", target=text, requires_explicit_confirmation=True)
 
     # Project / decision / completion recall.
     if re.search(r"\bwhat decisions? (?:did|have) (?:we|i) make\b", lowered):
         return MemoryLifecycleIntent("recall_decisions", target=text)
-    if re.search(r"\bwhat (?:did|have) i (?:complete|completed|finish|finished|accomplish|accomplished)\b", lowered):
+    if re.search(
+        r"\bwhat (?:did|have) i (?:complete|completed|finish|finished|accomplish|accomplished)"
+        r"(?:\s+(?:recently|today|lately|this week))?\b",
+        lowered,
+    ):
         return MemoryLifecycleIntent("recall_completed", target=text)
     m = re.search(r"\bwhat do you remember about (?:my\s+|the\s+)?(.+?)(?:\s+project)?[?.!\s]*$", text, re.IGNORECASE)
     if m:
-        return MemoryLifecycleIntent("recall_project", target=m.group(1).strip())
+        target = m.group(1).strip()
+        if target.casefold() in ("me", "myself", "us"):
+            return None
+        return MemoryLifecycleIntent("recall_project", target=target)
 
     return None

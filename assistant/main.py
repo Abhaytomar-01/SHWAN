@@ -19,6 +19,11 @@ from memory.service import (
     update_memory_statuses, purge_memories,
     update_memory_metadata_for_maintenance,
     update_memory_embedding_for_maintenance,
+    soft_delete_memory,
+    get_projects, get_episodes, get_memory_links,
+    purge_project, save_episode, create_memory_link,
+    retrieve_memories_unified,
+    has_v3_schema,
 )
 from assistant.core import SHWANCore
 from tools.policy import AutonomyMode
@@ -1011,40 +1016,248 @@ def _filter_project_records(question, records):
     return [r for r in records if not _is_project_record(r)]
 
 
-def get_context_memories(question, limit=5):
-    """A few relevant, current facts, only when the request is personal."""
+def get_unified_context_memories(question, limit=5, *, active_project_id=None):
+    """Unified Memory 2.0 retrieval over semantic facts, episodes, and projects.
+
+    Always runs with ``sensitive_access_authorization=None`` so sensitive and
+    restricted records can never enter ordinary conversational LLM prompts.
+    Returns ``(context_lines, UnifiedRetrievalResult)``.
+    """
+    from memory.v2.retrieval import UnifiedRetrievalResult
 
     if not needs_personal_context(question):
-        return []
+        return [], UnifiedRetrievalResult()
 
     records = current_records()
-    allowed_records = [
-        r for r in _filter_project_records(question, records)
-        if str(r.get("sensitivity") or "normal").casefold() not in ("sensitive", "restricted")
-    ]
-    allowed_ids = {r["id"] for r in allowed_records}
-    found = []
-
+    allowed_ids = {r["id"] for r in records}
     try:
-        found = [
-            result.fact.content
-            for result in retrieve(question, allowed_records, limit)
-            if result.score >= 0.2
-        ]
-    except Exception as error:
-        print(f"[Memory lookup failed: {type(error).__name__}]")
-
+        episodes = get_episodes()
+    except Exception:
+        episodes = []
     try:
-        found += [
-            memory["content"]
-            for memory in retrieve_relevant_memories(question, limit=limit)
-            if memory["category"] in RECALL_CATEGORIES
-            and memory["id"] in allowed_ids
-        ]
+        projects = get_projects()
+    except Exception:
+        projects = []
+    try:
+        links = get_memory_links()
+    except Exception:
+        links = []
+
+    semantic_scores = {}
+    try:
+        for memory in retrieve_relevant_memories(question, limit=limit):
+            if (
+                memory.get("category") in RECALL_CATEGORIES
+                and memory.get("id") in allowed_ids
+            ):
+                sim = memory.get("similarity")
+                if isinstance(sim, (int, float)) and not isinstance(sim, bool):
+                    semantic_scores[("memory", str(memory["id"]))] = float(sim)
     except Exception as error:
         print(f"[Semantic lookup failed: {type(error).__name__}]")
 
-    return list(dict.fromkeys(found))[:limit]
+    try:
+        unified = retrieve_memories_unified(
+            question,
+            memories=records,
+            episodes=episodes,
+            projects=projects,
+            links=links,
+            semantic_scores=semantic_scores,
+            active_project_id=active_project_id,
+            sensitive_access_authorization=None,
+            limit=limit,
+            min_score=0.2,
+        )
+    except Exception as error:
+        print(f"[Memory lookup failed: {type(error).__name__}]")
+        return [], UnifiedRetrievalResult()
+
+    if unified.clarification_needed:
+        return [], unified
+
+    lines = list(dict.fromkeys(hit.content for hit in unified.hits if hit.content))[:limit]
+    return lines, unified
+
+
+def get_context_memories(question, limit=5):
+    """A few relevant, current facts, only when the request is personal."""
+    lines, _ = get_unified_context_memories(question, limit=limit)
+    return lines
+
+
+_DEFAULT_GET_CONTEXT_MEMORIES = get_context_memories
+
+
+def offer_task_episode_approval(proposal, *, source="typed"):
+    """Ask the user before persisting a grounded task-outcome episode.
+
+    Never persists unapproved episodes. Uses identical voice/text authorization.
+    Returns the saved episode_id or None if declined/unavailable.
+    """
+    if proposal is None:
+        return None
+    req = proposal.to_request_dict()
+    grant = authorize_user_write(
+        "save_episode",
+        req,
+        f"Save this task outcome to episodic memory? {proposal.summary}",
+        spoken_prompt=f"Should I remember this outcome: {proposal.summary}",
+        source=source,
+    )
+    if grant is None:
+        return None
+    try:
+        episode_id = save_episode(
+            req["summary"],
+            req["event_type"],
+            source=req["source"],
+            confidence=req["confidence"],
+            sensitivity=req["sensitivity"],
+            project_id=req["project_id"],
+            task_run_id=req["task_run_id"],
+            provenance=req["provenance"],
+            dedup_key_basis=req["dedup_key_basis"],
+            authorization=grant,
+        )
+        if proposal.task_run_id:
+            link_grant = authorize_user_write(
+                "create_memory_link",
+                {
+                    "source_type": "episode",
+                    "source_id": str(episode_id),
+                    "target_type": "task_run",
+                    "target_id": str(proposal.task_run_id),
+                    "relation_type": "relates_to_task_run",
+                    "provenance": {"task_run_id": str(proposal.task_run_id)},
+                    "confidence": proposal.confidence,
+                },
+                "Link this episode to the task run?",
+                spoken_prompt="Should I link this memory to that task?",
+                source=source,
+            )
+            if link_grant is not None:
+                create_memory_link(
+                    "episode", episode_id,
+                    "task_run", str(proposal.task_run_id),
+                    "relates_to_task_run",
+                    provenance={"task_run_id": str(proposal.task_run_id)},
+                    confidence=proposal.confidence,
+                    authorization=link_grant,
+                )
+        return episode_id
+    except Exception as error:
+        print(f"[Episode save failed: {type(error).__name__}]")
+        return None
+
+
+def handle_memory_lifecycle(message):
+    """Handle natural-language Memory 2.0 lifecycle requests safely.
+
+    Returns a reply string when handled, or None to fall through to normal flow.
+    """
+    from memory.v2.lifecycle import classify_lifecycle_intent
+    from memory.v2.projects import resolve_project
+
+    intent = classify_lifecycle_intent(message)
+    if intent is None:
+        return None
+
+    if intent.kind == "forget_ambiguous":
+        return (
+            "Which specific memory or project do you want me to forget? "
+            "I won't delete anything without knowing the exact target."
+        )
+
+    if intent.kind == "forget_project":
+        try:
+            projects = get_projects()
+        except Exception:
+            projects = []
+        resolution = resolve_project(intent.target, projects)
+        if resolution.status == "ambiguous":
+            names = ", ".join(resolution.candidate_names)
+            return f"Multiple projects match ({names}). Which project should I permanently delete?"
+        if resolution.status != "unique":
+            return f"I couldn't find a unique project matching '{intent.target}'. Nothing was deleted."
+        pid = resolution.project_ids[0]
+        label = resolution.candidate_names[0]
+        req = {"project_id": pid, "cascade_memories": True, "cascade_episodes": True}
+        grant = authorize_user_write(
+            "purge_project",
+            req,
+            f"Permanently delete project '{label}' and all linked memories, episodes, and history?",
+            resource_id=pid,
+            strong=True,
+        )
+        if grant is None:
+            return "Nothing was deleted."
+        purge_project(pid, cascade_memories=True, cascade_episodes=True, authorization=grant)
+        return f"Permanently deleted project '{label}' and its linked records."
+
+    if intent.kind == "soft_delete":
+        matches = [r for r in get_structured_memories() if is_current(r) and mentions(r, intent.target)]
+        if not matches:
+            return "I found no matching active memory to archive."
+        if len(matches) > 1:
+            ids = ", ".join(str(r["id"]) for r in matches)
+            return f"Multiple memories match ({ids}). Please specify which one to archive."
+        mid = matches[0]["id"]
+        grant = authorize_user_write(
+            "soft_delete_memory",
+            {"memory_id": mid},
+            f"Soft-delete memory [{mid}] (history will be preserved)?",
+            spoken_prompt=f"Should I archive memory {mid} while keeping its history?",
+            resource_id=mid,
+        )
+        if grant is None:
+            return "Nothing was archived."
+        soft_delete_memory(mid, authorization=grant)
+        return f"Archived memory {mid}. Its history is preserved."
+
+    if intent.kind == "recall_decisions":
+        try:
+            eps = [
+                e for e in get_episodes()
+                if e.get("event_type") == "decision"
+                and str(e.get("sensitivity") or "normal").casefold() not in ("sensitive", "restricted")
+            ]
+        except Exception:
+            eps = []
+        if not eps:
+            return "I don't have any saved decision episodes yet."
+        return "Saved decisions: " + "; ".join(e["summary"] for e in eps[:5])
+
+    if intent.kind == "recall_completed":
+        try:
+            eps = [
+                e for e in get_episodes()
+                if e.get("event_type") in ("milestone", "task_outcome", "outcome")
+                and str(e.get("sensitivity") or "normal").casefold() not in ("sensitive", "restricted")
+                and str((e.get("provenance") or {}).get("task_outcome", "success")).casefold() == "success"
+            ]
+        except Exception:
+            eps = []
+        if not eps:
+            return "I don't have any saved completed-outcome episodes yet."
+        return "Completed items: " + "; ".join(e["summary"] for e in eps[:5])
+
+    if intent.kind == "recall_project":
+        lines, unified = get_unified_context_memories(message, limit=5)
+        if unified.clarification_needed:
+            names = ", ".join(unified.ambiguous_projects)
+            return f"I have multiple matching projects ({names}). Which one do you mean?"
+        if not lines:
+            return f"I don't have any saved memories for '{intent.target}' yet."
+        return "Here is what I remember: " + "; ".join(lines)
+
+    if intent.kind in ("outdated", "correct"):
+        return (
+            "Which specific memory should I update or mark as outdated? "
+            "I won't overwrite any saved fact without your confirmation."
+        )
+
+    return None
 
 
 def control_memories(message):
@@ -2078,8 +2291,12 @@ def _handle_message(core, messages, user_input, *, reply_language=None, source="
         return _record(result.message)
 
     # ------------------------------------------------------------------
-    # Memory control (forget / mark finished)
+    # Memory control (forget / mark finished) & Memory 2.0 lifecycle
     # ------------------------------------------------------------------
+    lifecycle_reply = handle_memory_lifecycle(user_input)
+    if lifecycle_reply is not None:
+        return _record(lifecycle_reply)
+
     if control_memories(user_input):
         # control_memories prints its own output; record a minimal entry.
         messages.extend([
@@ -2133,10 +2350,26 @@ def _handle_message(core, messages, user_input, *, reply_language=None, source="
     # ------------------------------------------------------------------
     # Intelligence engine — LLM planning, action execution
     # ------------------------------------------------------------------
+    if get_context_memories is not _DEFAULT_GET_CONTEXT_MEMORIES:
+        context_lines = get_context_memories(user_input)
+        unified_result = None
+    else:
+        context_lines, unified_result = get_unified_context_memories(user_input)
+    if unified_result is not None and unified_result.clarification_needed:
+        names = ", ".join(unified_result.ambiguous_projects)
+        clarify = f"I found multiple matching projects ({names}). Which one do you mean?"
+        messages.append({"role": "user", "content": user_input})
+        messages.append({
+            "role": "assistant",
+            "content": clarify,
+            "pending_request": user_input,
+        })
+        return clarify
+
     messages.append({"role": "user", "content": user_input})
 
     result = core.process_message(
-        user_input, messages, get_context_memories(user_input),
+        user_input, messages, context_lines,
         reply_language=reply_language,
         provenance=source,
     )
@@ -2145,6 +2378,17 @@ def _handle_message(core, messages, user_input, *, reply_language=None, source="
         record_event("planning_error")
         messages.pop()
         return "I had trouble understanding that. Please try again."
+
+    # Offer grounded episode proposal for meaningful task outcomes (requires approval).
+    # Only prompt when Schema v3 episodes storage is actually initialized.
+    proposal = getattr(result, "episode_proposal", None)
+    if proposal is not None and source in ("typed", "text", "voice"):
+        try:
+            v3_ready = has_v3_schema()
+        except Exception:
+            v3_ready = False
+        if v3_ready:
+            offer_task_episode_approval(proposal, source=source)
 
     reply = result.message
 

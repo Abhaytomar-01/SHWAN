@@ -525,19 +525,12 @@ class MemoryV2FoundationTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             apply_consolidation_proposal(dup_prop)
 
-        # Authorized archive_duplicate preserves history and creates duplicates link.
-        status_req = {"updates": ((dup_prop.secondary_id, "archived"),)}
-        link_req = {
-            "source_type": "memory", "source_id": str(dup_prop.primary_id),
-            "target_type": "memory", "target_id": str(dup_prop.secondary_id),
-            "relation_type": "duplicates",
-            "provenance": {"consolidation_kind": "exact_duplicate", "similarity": 1.0},
-            "confidence": 0.95,
-        }
+        # Authorized archive_duplicate runs atomically under ONE grant:
+        # status update, history snapshot, duplicates link, and receipt.
+        cons_req = dup_prop.to_request_dict()
         res = apply_consolidation_proposal(
             dup_prop,
-            status_authorization=self._approve("update_memory_statuses", status_req),
-            link_authorization=self._approve("create_memory_link", link_req),
+            authorization=self._approve("consolidate_memories", cons_req),
         )
         self.assertTrue(res["status_updated"])
         self.assertIsNotNone(res["link_id"])
@@ -579,9 +572,20 @@ class MemoryV2FoundationTests(unittest.TestCase):
         # Also excluded from app.get_context_memories() and generate_local_memory_answer()!
         with patch.object(app, "retrieve_relevant_memories", return_value=[]):
             self.assertEqual(app.get_context_memories("What is my API recovery code?"), [])
-        # Explicitly authorized sensitive retrieval returns it.
-        allowed = retrieve_unified("What is my API recovery code?", memories=memories, projects=projects,
-                                   include_sensitive=True)
+        # Explicitly authorized sensitive retrieval (single-use grant) returns it.
+        from memory.v2.retrieval import sensitive_query_request
+        sens_query = "What is my API recovery code?"
+        sens_grant = self._approve(
+            "read_sensitive_memory",
+            sensitive_query_request(sens_query),
+            strong=True,
+        )
+        allowed = retrieve_unified(
+            sens_query,
+            memories=memories,
+            projects=projects,
+            sensitive_access_authorization=sens_grant,
+        )
         self.assertTrue(any("SECRET-999" in h.content for h in allowed.hits))
 
     # ------------------------------------------------------------------

@@ -32,6 +32,38 @@ class ConsolidationProposal:
     similarity: float
     recommended_action: str  # "archive_duplicate" | "supersede_old" | "link_only" | "ask_user"
     metadata: dict[str, Any] = field(default_factory=dict)
+    expected_primary_updated_at: str | None = None
+    expected_secondary_updated_at: str | None = None
+    expected_secondary_status: str | None = None
+
+    def relation_type(self) -> str:
+        return {
+            "exact_duplicate": "duplicates",
+            "near_duplicate": "duplicates",
+            "contradiction": "contradicts",
+            "superseded": "supersedes",
+            "related": "supports",
+        }.get(self.kind, "supports")
+
+    def target_status(self) -> str | None:
+        if self.recommended_action == "archive_duplicate":
+            return "archived"
+        if self.recommended_action == "supersede_old":
+            return "past"
+        return None
+
+    def to_request_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "primary_id": int(self.primary_id),
+            "secondary_id": int(self.secondary_id),
+            "recommended_action": self.recommended_action,
+            "relation_type": self.relation_type(),
+            "target_status": self.target_status(),
+            "expected_primary_updated_at": self.expected_primary_updated_at,
+            "expected_secondary_updated_at": self.expected_secondary_updated_at,
+            "expected_secondary_status": self.expected_secondary_status,
+        }
 
 
 def analyze_memories_for_consolidation(
@@ -62,6 +94,9 @@ def analyze_memories_for_consolidation(
                 similarity=round(float(score), 4),
                 recommended_action=action,
                 metadata=dict(meta or {}),
+                expected_primary_updated_at=first.get("updated_at") or first.get("created_at"),
+                expected_secondary_updated_at=second.get("updated_at") or second.get("created_at"),
+                expected_secondary_status=second.get("status"),
             )
         )
 
@@ -125,61 +160,15 @@ def analyze_memories_for_consolidation(
 def apply_consolidation_proposal(
     proposal: ConsolidationProposal,
     *,
-    status_authorization=None,
-    link_authorization=None,
+    authorization=None,
 ) -> dict[str, Any]:
-    """Execute one user-approved consolidation proposal safely and atomically.
+    """Execute one user-approved consolidation proposal in a single DB transaction.
 
-    - ``archive_duplicate`` marks secondary ``archived`` (history preserved) and
-      optionally creates a ``duplicates`` link.
-    - ``supersede_old`` marks secondary ``past`` (history preserved) and
-      optionally creates a ``supersedes`` link.
-    - ``link_only`` / ``ask_user`` only creates a typed relationship link
-      (``contradicts`` / ``supports`` / ``duplicates``) without destroying data.
+    Status transition, history snapshot, typed relationship link, and
+    idempotency receipt commit atomically or roll back completely.
     """
     from memory import service as memory_service
 
-    relation_map = {
-        "exact_duplicate": "duplicates",
-        "near_duplicate": "duplicates",
-        "contradiction": "contradicts",
-        "superseded": "supersedes",
-        "related": "supports",
-    }
-    relation_type = relation_map.get(proposal.kind, "supports")
-    result: dict[str, Any] = {
-        "kind": proposal.kind,
-        "status_updated": False,
-        "link_id": None,
-    }
-
-    if proposal.recommended_action in ("archive_duplicate", "supersede_old"):
-        if status_authorization is None:
-            raise PermissionError("Explicit authorization is required to update memory status.")
-        target_status = "archived" if proposal.recommended_action == "archive_duplicate" else "past"
-        updates = ((int(proposal.secondary_id), target_status),)
-        result["status_updated"] = memory_service.update_memory_statuses(
-            updates, authorization=status_authorization
-        )
-        if link_authorization is not None and result["status_updated"]:
-            result["link_id"] = memory_service.create_memory_link(
-                "memory", proposal.primary_id,
-                "memory", proposal.secondary_id,
-                relation_type,
-                provenance={"consolidation_kind": proposal.kind, "similarity": proposal.similarity},
-                confidence=min(0.95, max(0.5, proposal.similarity)),
-                authorization=link_authorization,
-            )
-        return result
-
-    if link_authorization is None:
-        raise PermissionError("Explicit authorization is required to create a consolidation link.")
-    result["link_id"] = memory_service.create_memory_link(
-        "memory", proposal.primary_id,
-        "memory", proposal.secondary_id,
-        relation_type,
-        provenance={"consolidation_kind": proposal.kind, "reason": proposal.reason},
-        confidence=min(0.9, max(0.5, proposal.similarity or 0.6)),
-        authorization=link_authorization,
-    )
-    return result
+    if authorization is None:
+        raise PermissionError("Explicit single-use authorization is required for consolidation.")
+    return memory_service.apply_consolidation(proposal, authorization=authorization)

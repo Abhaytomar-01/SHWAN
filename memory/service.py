@@ -193,6 +193,10 @@ def update_memory_embedding_for_maintenance(memory_id, embedding, *, reason):
 # MEMORY 2.0 TRUSTED SERVICE BOUNDARY
 # ==========================================
 
+def has_v3_schema():
+    return database.has_v3_schema()
+
+
 def migrate_to_v3(*, authorization, backup_path=None):
     from memory.v2 import schema_v3
 
@@ -324,5 +328,71 @@ def archive_memory_link(link_id, *, authorization):
         return database.archive_memory_link(link_id, authorization=authorization)
     except Exception:
         _failed(authorization, "archive_memory_link")
+        raise
+
+
+def authorize_sensitive_memory_read(query, *, request_id=None, source="typed"):
+    """Request strong typed confirmation for sensitive/restricted memory recall."""
+    from memory.v2.retrieval import sensitive_query_request
+
+    request = sensitive_query_request(query)
+    return request_memory_write_approval(
+        "read_sensitive_memory",
+        request,
+        "Authorize reading sensitive personal memories for this query?",
+        resource_id=None,
+        request_id=request_id,
+        strong=True,
+        source=source,
+    )
+
+
+def retrieve_memories_unified(
+    query,
+    *,
+    memories=None,
+    episodes=None,
+    projects=None,
+    links=None,
+    semantic_scores=None,
+    active_project_id=None,
+    sensitive_access_authorization=None,
+    limit=5,
+    min_score=0.2,
+    now=None,
+):
+    """Trusted service entry point for unified Memory 2.0 retrieval."""
+    from memory.v2.retrieval import retrieve_unified
+
+    if memories is None:
+        memories = get_structured_memories()
+    if episodes is None:
+        episodes = get_episodes()
+    if projects is None:
+        projects = get_projects()
+    if links is None:
+        links = get_memory_links()
+    return retrieve_unified(
+        query,
+        memories=memories,
+        episodes=episodes,
+        projects=projects,
+        links=links,
+        semantic_scores=semantic_scores,
+        active_project_id=active_project_id,
+        sensitive_access_authorization=sensitive_access_authorization,
+        limit=limit,
+        min_score=min_score,
+        now=now,
+    )
+
+
+def apply_consolidation(proposal, *, authorization):
+    """Trusted service entry point for single-transaction atomic consolidation."""
+    _require_grant(authorization, "consolidate_memories")
+    try:
+        return database.apply_consolidation_atomic(proposal, authorization=authorization)
+    except Exception:
+        _failed(authorization, "consolidate_memories")
         raise
 

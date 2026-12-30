@@ -1331,6 +1331,19 @@ def delete_memory(memory_id, *, authorization=None):
 # MEMORY 2.0: PROJECTS, EPISODES & LINKS
 # ==========================================
 
+def has_v3_schema():
+    """Return True if Schema v3 tables (projects, episodes, memory_links) exist."""
+    connection = connect_db()
+    try:
+        return (
+            _table_exists(connection, "projects")
+            and _table_exists(connection, "episodes")
+            and _table_exists(connection, "memory_links")
+        )
+    finally:
+        connection.close()
+
+
 def _ensure_v3_table(connection, table_name):
     if not _table_exists(connection, table_name):
         raise RuntimeError(
@@ -2003,6 +2016,146 @@ def archive_memory_link(link_id, *, authorization=None):
         _record_receipt(connection, authorization, "archive_memory_link", changed)
         _commit_authorized_write(connection, authorization, "archive_memory_link", lid)
         return changed > 0
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def apply_consolidation_atomic(proposal, *, authorization=None):
+    """Apply status transition, history snapshot, link, and receipt in ONE transaction.
+
+    Rolls back every change on stale version, missing record, duplicate conflict,
+    or any link/history/audit failure so partial consolidation states cannot exist.
+    """
+    from memory.v2.schema_v3 import LINK_RELATION_TYPES, utc_now_iso
+
+    primary_id = int(proposal.primary_id)
+    secondary_id = int(proposal.secondary_id)
+    if primary_id == secondary_id:
+        raise ValueError("Cannot consolidate a memory record with itself.")
+    relation_type = proposal.relation_type()
+    if relation_type not in LINK_RELATION_TYPES:
+        raise ValueError(f"Invalid consolidation relation_type: {relation_type!r}")
+    target_status = proposal.target_status()
+    request = proposal.to_request_dict()
+    _require_write_authorization(
+        authorization, "consolidate_memories", request, resource_id=None
+    )
+
+    connection = _connect_db()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        _ensure_v3_table(connection, "memory_links")
+        replay, prior_link_id = _prior_receipt(connection, authorization, "consolidate_memories")
+        if replay:
+            connection.commit()
+            return {
+                "kind": proposal.kind,
+                "status_updated": bool(target_status),
+                "link_id": prior_link_id,
+                "replayed": True,
+            }
+
+        cursor = connection.cursor()
+        cols = _table_columns(connection, "memories")
+        has_updated_at = "updated_at" in cols
+
+        # 1. Verify both records exist and check optimistic timestamps / status.
+        primary_snap = _fetch_memory_snapshot(cursor, primary_id)
+        secondary_snap = _fetch_memory_snapshot(cursor, secondary_id)
+        if primary_snap is None or secondary_snap is None:
+            raise LookupError("One or both memories targeted for consolidation no longer exist.")
+
+        if has_updated_at:
+            p_ver = cursor.execute(
+                "SELECT COALESCE(updated_at, created_at) FROM memories WHERE id = ?",
+                (primary_id,),
+            ).fetchone()[0]
+            s_ver = cursor.execute(
+                "SELECT COALESCE(updated_at, created_at) FROM memories WHERE id = ?",
+                (secondary_id,),
+            ).fetchone()[0]
+        else:
+            p_ver = cursor.execute("SELECT created_at FROM memories WHERE id = ?", (primary_id,)).fetchone()[0]
+            s_ver = cursor.execute("SELECT created_at FROM memories WHERE id = ?", (secondary_id,)).fetchone()[0]
+
+        if proposal.expected_primary_updated_at and p_ver != proposal.expected_primary_updated_at:
+            raise RuntimeError("Stale consolidation proposal: primary memory was modified.")
+        if proposal.expected_secondary_updated_at and s_ver != proposal.expected_secondary_updated_at:
+            raise RuntimeError("Stale consolidation proposal: secondary memory was modified.")
+
+        current_sec_status = decrypt_value(secondary_snap["status"])
+        if proposal.expected_secondary_status is not None and current_sec_status != proposal.expected_secondary_status:
+            raise RuntimeError(
+                f"Stale consolidation proposal: secondary status changed from "
+                f"{proposal.expected_secondary_status!r} to {current_sec_status!r}."
+            )
+
+        # 2. Apply status transition + history inside the same transaction.
+        status_updated = False
+        now_iso = utc_now_iso()
+        if target_status is not None:
+            if current_sec_status in ("soft_deleted", "archived", "past", "superseded"):
+                raise RuntimeError(
+                    f"Secondary memory is already in non-active status '{current_sec_status}'."
+                )
+            new_values = dict(secondary_snap, status=encrypt_value(target_status))
+            _append_memory_history(cursor, secondary_id, secondary_snap, new_values, authorization.request_id)
+            if has_updated_at:
+                cursor.execute(
+                    "UPDATE memories SET status = ?, updated_at = ? WHERE id = ?",
+                    (new_values["status"], now_iso, secondary_id),
+                )
+            else:
+                cursor.execute(
+                    "UPDATE memories SET status = ? WHERE id = ?",
+                    (new_values["status"], secondary_id),
+                )
+            status_updated = True
+
+        # 3. Create typed relationship link inside the same transaction.
+        prov_payload = {
+            "consolidation_kind": proposal.kind,
+            "reason": proposal.reason,
+            "similarity": proposal.similarity,
+            "request_id": authorization.request_id,
+        }
+        prov_enc = encrypt_value(json.dumps(prov_payload, ensure_ascii=False, sort_keys=True))
+        confidence = min(0.95, max(0.5, float(proposal.similarity or 0.6)))
+        cursor.execute(
+            """
+            INSERT OR IGNORE INTO memory_links
+                (source_type, source_id, target_type, target_id, relation_type,
+                 provenance, confidence, created_at, status, request_id)
+            VALUES ('memory', ?, 'memory', ?, ?, ?, ?, ?, 'active', ?)
+            """,
+            (str(primary_id), str(secondary_id), relation_type,
+             prov_enc, confidence, now_iso, authorization.request_id),
+        )
+        if cursor.lastrowid:
+            link_id = cursor.lastrowid
+        else:
+            row = cursor.execute(
+                "SELECT link_id FROM memory_links WHERE source_type = 'memory' "
+                "AND source_id = ? AND target_type = 'memory' AND target_id = ? "
+                "AND relation_type = ?",
+                (str(primary_id), str(secondary_id), relation_type),
+            ).fetchone()
+            link_id = row[0] if row else None
+        if link_id is None:
+            raise RuntimeError("Consolidation failed to record the required relationship link.")
+
+        # 4. Record idempotency receipt and commit ONCE.
+        _record_receipt(connection, authorization, "consolidate_memories", link_id)
+        _commit_authorized_write(connection, authorization, "consolidate_memories", link_id)
+        return {
+            "kind": proposal.kind,
+            "status_updated": status_updated,
+            "link_id": link_id,
+            "replayed": False,
+        }
     except Exception:
         connection.rollback()
         raise
