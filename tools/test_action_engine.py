@@ -16,7 +16,7 @@ def add_numbers(a, b):
     return a + b
 
 
-def test_handler():
+def sample_handler():
     return "Action completed"
 
 
@@ -73,7 +73,7 @@ class TestActionEngine(unittest.TestCase):
                 "required": [],
                 "properties": {}
             },
-            handler=test_handler,
+            handler=sample_handler,
             permission_level=PermissionLevel.RESTRICTED
         ))
 
@@ -85,7 +85,7 @@ class TestActionEngine(unittest.TestCase):
                 "required": [],
                 "properties": {}
             },
-            handler=test_handler,
+            handler=sample_handler,
             permission_level=PermissionLevel.SENSITIVE
         ))
 
@@ -414,6 +414,120 @@ class TestActionEngine(unittest.TestCase):
 
         self.assertTrue(result.success)
         self.assertEqual(result.data, 123)
+
+
+class TestActionEngineAuditCorrelation(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        from security import audit
+        from tools.policy import AutonomyMode, AutonomyPolicy
+
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.audit_path = Path(folder.name) / "security-events.jsonl"
+        patcher = patch.object(audit, "AUDIT_PATH", self.audit_path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        self.registry = ToolRegistry()
+        self.registry.register(ToolDefinition(
+            name="safe_echo",
+            description="Safe tool",
+            parameters={"type": "object", "properties": {"value": {"type": "string"}}, "required": ["value"]},
+            handler=lambda value: value,
+            permission_level=PermissionLevel.SAFE,
+        ))
+        self.registry.register(ToolDefinition(
+            name="safe_boom",
+            description="Safe failing tool",
+            parameters={"type": "object", "properties": {}, "required": []},
+            handler=lambda: (_ for _ in ()).throw(RuntimeError("boom")),
+            permission_level=PermissionLevel.SAFE,
+        ))
+        self.registry.register(ToolDefinition(
+            name="restricted_op",
+            description="Restricted tool",
+            parameters={"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+            handler=lambda name: name,
+            permission_level=PermissionLevel.RESTRICTED,
+        ))
+        self.engine = ActionEngine(
+            self.registry,
+            PermissionManager(AutonomyPolicy(AutonomyMode.CONTROLLED)),
+            ApprovalManager(),
+        )
+
+    def _events(self):
+        import json
+        return [json.loads(line) for line in self.audit_path.read_text(encoding="utf-8").splitlines()]
+
+    def test_safe_action_correlates_request_id_across_lifecycle(self):
+        result = self.engine.execute("safe_echo", {"value": "hi"})
+        self.assertTrue(result.success)
+        events = self._events()
+        names = [e["event"] for e in events]
+        self.assertEqual(
+            names,
+            ["action_requested", "policy_decision", "action_execution_started", "action_executed"],
+        )
+        ids = {e["request_id"] for e in events}
+        self.assertEqual(len(ids), 1)
+        self.assertIsNotNone(next(iter(ids)))
+
+    def test_failed_safe_action_correlates_request_id(self):
+        result = self.engine.execute("safe_boom", {})
+        self.assertFalse(result.success)
+        events = self._events()
+        self.assertEqual(
+            [e["event"] for e in events],
+            ["action_requested", "policy_decision", "action_execution_started", "action_failed"],
+        )
+        ids = {e["request_id"] for e in events}
+        self.assertEqual(len(ids), 1)
+        self.assertIsNotNone(next(iter(ids)))
+
+    def test_approved_action_shares_request_id_from_approval_to_execution(self):
+        with patch("assistant.voice.confirm.ask", None), patch("builtins.input", return_value="yes"):
+            grant = self.engine.request_approval("restricted_op", {"name": "Safari"})
+        self.assertIsNotNone(grant)
+        result = self.engine.execute("restricted_op", {"name": "Safari"}, approval_grant=grant)
+        self.assertTrue(result.success)
+        events = self._events()
+        self.assertTrue(all(e["request_id"] == grant.request_id for e in events))
+        self.assertIn("approval_requested", [e["event"] for e in events])
+        self.assertIn("approval_granted", [e["event"] for e in events])
+        self.assertIn("action_executed", [e["event"] for e in events])
+
+    def test_denied_execution_paths_preserve_request_id(self):
+        cases = (
+            ("missing_tool", {}, None, "tool_not_registered"),
+            ("safe_echo", {"value": 123}, None, "invalid_arguments"),
+            ("restricted_op", {"name": "Safari"}, None, "approval_required"),
+        )
+        for tool_name, args, grant, reason in cases:
+            with self.subTest(reason=reason):
+                self.audit_path.write_text("", encoding="utf-8")
+                result = self.engine.execute(tool_name, args, approval_grant=grant)
+                self.assertFalse(result.success)
+                events = self._events()
+                denied = [e for e in events if e["event"] == "authorization_denied"]
+                self.assertEqual(len(denied), 1)
+                self.assertEqual(denied[0]["reason_code"], reason)
+                self.assertIsNotNone(denied[0]["request_id"])
+                self.assertEqual(denied[0]["request_id"], events[0]["request_id"])
+
+        self.audit_path.write_text("", encoding="utf-8")
+        with patch("assistant.voice.confirm.ask", None), patch("builtins.input", return_value="yes"):
+            grant = self.engine.request_approval("restricted_op", {"name": "Safari"})
+        self.audit_path.write_text("", encoding="utf-8")
+        result = self.engine.execute("restricted_op", {"name": "Firefox"}, approval_grant=grant)
+        self.assertFalse(result.success)
+        events = self._events()
+        denied = [e for e in events if e["event"] == "authorization_denied"]
+        self.assertEqual(denied[0]["reason_code"], "invalid_or_expired_grant")
+        self.assertEqual(denied[0]["request_id"], grant.request_id)
+        self.assertEqual(denied[0]["grant_id"], grant.grant_id)
 
 
 if __name__ == "__main__":

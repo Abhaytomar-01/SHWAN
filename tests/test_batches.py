@@ -9,10 +9,14 @@ from cryptography.fernet import Fernet
 
 from assistant.core import SHWANCore
 from memory import database
+from memory.service import (initialize_memory_store, save_memory,
+                            update_memory_with_history, purge_memory)
+from tests.security_fixtures import approved_grant
 from memory.v2.control import (conflicts, finished_target, forget_target, is_current,
                                mentions, temporary_status)
 from memory.v2.retrieval import retrieve
 from tools import mac
+from tools.policy import AutonomyMode, AutonomyPolicy
 
 
 class MemoryControlTests(unittest.TestCase):
@@ -41,12 +45,26 @@ class MemoryControlTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, \
              patch.object(database, "DATABASE_PATH", Path(folder) / "t.db"), \
              patch.object(database, "_cipher", Fernet(Fernet.generate_key())):
-            connection = database.connect_db()
-            database.create_tables(connection)
-            connection.close()
-            memory_id = database.save_memory("personal", "old")
-            database.update_memory_with_history(memory_id, "personal", "new", [0.1])
-            self.assertTrue(database.purge_memory(memory_id))
+            initialize_memory_store()
+            create_request = dict(category="personal", content="old", embedding=None,
+                                  memory_type=None, subject=None, status=None,
+                                  attribute=None, value=None, source=None)
+            memory_id = save_memory(
+                "personal", "old", authorization=approved_grant("save_memory", create_request)
+            )
+            update_request = dict(memory_id=memory_id, new_category="personal",
+                                  new_content="new", new_embedding=[0.1], memory_type=None,
+                                  subject=None, status=None)
+            update_memory_with_history(memory_id, "personal", "new", [0.1],
+                                       authorization=approved_grant(
+                                           "update_memory_with_history", update_request,
+                                           resource_id=memory_id, strong=True))
+            self.assertTrue(purge_memory(
+                memory_id, authorization=approved_grant(
+                    "purge_memory", {"memory_id": memory_id},
+                    resource_id=memory_id, strong=True,
+                )
+            ))
             self.assertEqual(database.get_structured_memories(), [])
             self.assertEqual(database.get_memory_history(memory_id), [])
 
@@ -69,14 +87,16 @@ def step(tool, **arguments):
 class ActionTests(unittest.TestCase):
     def test_plans_next_step_from_results(self):
         core = SHWANCore(Model(step("get_time"), step("open_app", name="Safari"),
-                               {"type": "response", "response": "ok"}))
+                               {"type": "response", "response": "ok"}),
+                         policy=AutonomyPolicy(AutonomyMode.CONTROLLED))
         with patch("builtins.input", return_value="yes"), patch.object(mac, "_run") as run:
             result = core.process_message("check the time then open Safari")
         self.assertEqual([r["status"] for r in result.execution_records], ["success", "success"])
         run.assert_called_once_with(["open", "-a", "Safari"])
 
     def test_nothing_runs_without_approval(self):
-        core = SHWANCore(Model(step("open_app", name="Safari")))
+        core = SHWANCore(Model(step("open_app", name="Safari")),
+                         policy=AutonomyPolicy(AutonomyMode.CONTROLLED))
         with patch("builtins.input", return_value="no"), patch.object(mac, "_run") as run:
             core.process_message("open Safari")
         run.assert_not_called()

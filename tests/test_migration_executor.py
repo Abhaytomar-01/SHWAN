@@ -7,6 +7,7 @@ from memory.v2.migration_executor import (
     apply_migration,
     restore_archived_memory,
 )
+from tests.security_fixtures import approved_grant
 
 
 def encrypt(value):
@@ -124,10 +125,21 @@ class MigrationExecutorTests(unittest.TestCase):
 
         self.connection.commit()
 
-    def test_migration_and_restore(self):
-        result = apply_migration(
-            self.connection, encrypt, decrypt
+    def apply_approved_migration(self):
+        grant = approved_grant(
+            "apply_memory_migration", {"migration": "v2_cleanup"}, strong=True,
         )
+        return apply_migration(self.connection, encrypt, decrypt, authorization=grant)
+
+    def restore_approved_archive(self, memory_id):
+        grant = approved_grant(
+            "restore_archived_memory", {"memory_id": memory_id},
+            resource_id=memory_id, strong=True,
+        )
+        return restore_archived_memory(self.connection, memory_id, authorization=grant)
+
+    def test_migration_and_restore(self):
+        result = self.apply_approved_migration()
 
         self.assertEqual(result["status"], "success")
         self.assertEqual(result["archived"], 9)
@@ -188,7 +200,7 @@ class MigrationExecutorTests(unittest.TestCase):
             FROM memory_archive WHERE original_memory_id = 4
         """).fetchone()
 
-        self.assertTrue(restore_archived_memory(self.connection, 4))
+        self.assertTrue(self.restore_approved_archive(4))
 
         restored = self.connection.execute("""
             SELECT category, content
@@ -210,7 +222,7 @@ class MigrationExecutorTests(unittest.TestCase):
         self.connection.commit()
 
         with self.assertRaises(RuntimeError):
-            apply_migration(self.connection, encrypt, decrypt)
+            self.apply_approved_migration()
 
         self.assertEqual(
             self.connection.execute(
@@ -227,13 +239,13 @@ class MigrationExecutorTests(unittest.TestCase):
         self.assertIsNone(archive_table)
 
     def test_second_migration_attempt_is_rejected(self):
-        apply_migration(self.connection, encrypt, decrypt)
+        self.apply_approved_migration()
 
         with self.assertRaises(RuntimeError):
-            apply_migration(self.connection, encrypt, decrypt)
+            self.apply_approved_migration()
 
     def test_restore_rejects_existing_id(self):
-        apply_migration(self.connection, encrypt, decrypt)
+        self.apply_approved_migration()
 
         archived = self.connection.execute("""
             SELECT category, content, created_at, embedding,
@@ -253,7 +265,7 @@ class MigrationExecutorTests(unittest.TestCase):
         self.connection.commit()
 
         with self.assertRaises(RuntimeError):
-            restore_archived_memory(self.connection, 4)
+            self.restore_approved_archive(4)
 
         remaining = self.connection.execute("""
             SELECT 1 FROM memory_archive
@@ -264,7 +276,7 @@ class MigrationExecutorTests(unittest.TestCase):
 
     def test_missing_archive_cannot_be_restored(self):
         with self.assertRaises(ValueError):
-            restore_archived_memory(self.connection, 999)
+            self.restore_approved_archive(999)
 
 
 if __name__ == "__main__":

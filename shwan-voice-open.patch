@@ -1,0 +1,126 @@
+diff --git a/assistant/main.py b/assistant/main.py
+index d7980b5..df4a4e3 100644
+--- a/assistant/main.py
++++ b/assistant/main.py
+@@ -1609,7 +1609,10 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
+         tool_name, arguments = note
+         if tool_name == "need_text":
+             return remember_origin_exchange("What should I write in TextEdit?")
+-        result = core.execute_tool(tool_name, arguments)
++        grant = core.action_engine.request_approval(tool_name, arguments)
++        if grant is None:
++            return remember_origin_exchange("Okay, I won't do that.")
++        result = core.action_engine.execute(tool_name, arguments, approval_grant=grant)
+         reply = ("Created a new TextEdit document." if tool_name == "write_note"
+                  else "Opened TextEdit.") if result.success else result.message
+         return remember_origin_exchange(reply)
+diff --git a/tests/test_textedit_notes.py b/tests/test_textedit_notes.py
+index 4036d6e..ad784e1 100644
+--- a/tests/test_textedit_notes.py
++++ b/tests/test_textedit_notes.py
+@@ -19,11 +19,13 @@ class TextEditNoteTests(unittest.TestCase):
+ 
+     def test_followup_uses_existing_tool(self):
+         core = Mock()
+-        core.execute_tool.return_value = SimpleNamespace(success=True, message="")
++        core.action_engine.execute.return_value = SimpleNamespace(success=True, message="")
+         messages = []
+         self.assertIn("What should", app._handle_message(core, messages, "Open notepad and write this"))
+         self.assertIn("Created", app._handle_message(core, messages, "Meeting at five."))
+-        core.execute_tool.assert_called_once_with("write_note", {"text": "Meeting at five."})
++        core.action_engine.execute.assert_called_once_with(
++            "write_note", {"text": "Meeting at five."},
++            approval_grant=core.action_engine.request_approval.return_value)
+ 
+     @patch.object(mac, "_run")
+     def test_text_is_passed_as_argument(self, run):
+diff --git a/tests/test_voice_app_approval.py b/tests/test_voice_app_approval.py
+new file mode 100644
+index 0000000..a3e8b61
+--- /dev/null
++++ b/tests/test_voice_app_approval.py
+@@ -0,0 +1,46 @@
++import unittest
++from unittest.mock import patch
++
++from assistant.core import SHWANCore
++from assistant.main import _handle_message
++from assistant.voice import confirm
++from tools import mac
++
++NO_TYPING = AssertionError("asked by typing")
++
++
++class VoiceAppApprovalTests(unittest.TestCase):
++    def say(self, text, answer):
++        questions = []
++
++        def ask(question):
++            questions.append(question)
++            return answer
++
++        with patch.object(confirm, "ask", ask), patch.object(mac, "_run") as run, \
++             patch("builtins.input", side_effect=NO_TYPING):
++            _handle_message(SHWANCore(ollama_client=object()), [], text)
++        return questions, run.call_count
++
++    def test_spoken_yes_opens_textedit(self):
++        self.assertEqual(self.say("open notepad", True), (["Should I open TextEdit?"], 1))
++
++    def test_spoken_no_opens_nothing(self):
++        self.assertEqual(self.say("open notepad", False)[1], 0)
++
++    def test_planned_app_uses_voice(self):
++        core = SHWANCore(ollama_client=object())
++        with patch.object(confirm, "ask", return_value=True), \
++             patch("builtins.input", side_effect=NO_TYPING):
++            grant = core.action_engine.request_approval("open_app", {"name": "Safari"})
++        self.assertIsNotNone(grant)
++
++    def test_other_actions_stay_typed(self):
++        core = SHWANCore(ollama_client=object())
++        with patch.object(confirm, "ask", side_effect=AssertionError("asked by voice")), \
++             patch("builtins.input", return_value="no"):
++            self.assertIsNone(core.action_engine.request_approval("write_note", {"text": "x"}))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tools/approval.py b/tools/approval.py
+index 85d7c1e..183b881 100644
+--- a/tools/approval.py
++++ b/tools/approval.py
+@@ -7,6 +7,7 @@ import time
+ from dataclasses import dataclass
+ from typing import Any
+ 
++from assistant.voice import confirm as voice_confirm
+ from tools.permissions import PermissionLevel
+ 
+ 
+@@ -80,6 +81,15 @@ class ApprovalManager:
+         except (TypeError, ValueError):
+             raise ValueError("Action arguments cannot be safely serialized.")
+ 
++        # In voice mode, opening an app is approved by voice. Everything
++        # else (writing, reminders, deleting) is still typed.
++        if tool_name == "open_app" and permission_level == PermissionLevel.RESTRICTED \
++                and voice_confirm.ask:
++            if not voice_confirm.ask(f"Should I open {arguments.get('name')}?"):
++                print("Action rejected.")
++                return None
++            return self._issue_grant(tool_name, request_hash, permission_level)
++
+         print("\n========== ACTION APPROVAL ==========")
+         print(f"Tool: {tool_name}")
+         print(f"Arguments: {json.dumps(arguments, indent=2)}")
+@@ -103,6 +113,9 @@ class ApprovalManager:
+                 print("Strong confirmation rejected.")
+                 return None
+ 
++        return self._issue_grant(tool_name, request_hash, permission_level)
++
++    def _issue_grant(self, tool_name, request_hash, permission_level):
+         token = secrets.token_urlsafe(32)
+ 
+         grant = ApprovalGrant(

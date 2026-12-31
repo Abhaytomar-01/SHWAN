@@ -4,10 +4,12 @@ import json
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
+from assistant.model_settings import get_chat_model
+from assistant.model_router import current_chat_model, managed_request, routing_enabled, prepare_chat
 
 
 class OllamaClient:
-    def __init__(self, base_url="http://127.0.0.1:11434", model="llama3.2:latest", timeout=120):
+    def __init__(self, base_url="http://127.0.0.1:11434", model=None, timeout=120):
         if not isinstance(base_url, str):
             raise ValueError("Ollama base URL must be a string.")
         parsed_url = urlsplit(base_url)
@@ -21,6 +23,8 @@ class OllamaClient:
             or parsed_url.fragment
         ):
             raise ValueError("SHWAN currently permits Ollama on localhost only.")
+        if model is None:
+            model = get_chat_model()
         if not isinstance(model, str) or not model.strip():
             raise ValueError("A model name is required.")
         if type(timeout) not in (int, float) or timeout <= 0:
@@ -30,6 +34,16 @@ class OllamaClient:
         self.timeout = timeout
 
     def request(self, endpoint, payload):
+        if endpoint == "/api/chat" and routing_enabled():
+            payload = dict(payload)
+            payload["model"] = current_chat_model(payload["model"])
+            payload["keep_alive"] = "2m"
+            payload = prepare_chat(payload)
+            return managed_request(self.base_url, payload["model"],
+                                   lambda: self._request_raw(endpoint, payload))
+        return self._request_raw(endpoint, payload)
+
+    def _request_raw(self, endpoint, payload):
         if endpoint not in ("/api/chat",):
             raise ValueError("Unsupported Ollama endpoint.")
         data = json.dumps(payload, allow_nan=False).encode("utf-8")

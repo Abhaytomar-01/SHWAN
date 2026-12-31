@@ -97,21 +97,26 @@ class EngineTests(unittest.TestCase):
         engine = IntelligenceEngine(client, self.registry, self.actions, self.permissions)
         result = engine.process("Do something", [{"role":"user","content":"Do something"}])
         self.assertEqual(self.calls, [])
-        self.assertEqual(result.execution_records[0]["status"], "rejected")
+        self.assertEqual(result.execution_records[0]["status"], "tool_not_found")
 
     def test_invalid_arguments_do_not_execute(self):
         client = FakeClient(['{"type":"tool_plan","steps":[{"tool":"echo","arguments":{"value":42}}]}'])
         engine = IntelligenceEngine(client, self.registry, self.actions, self.permissions)
         result = engine.process("Echo", [{"role":"user","content":"Echo"}])
         self.assertEqual(self.calls, [])
-        self.assertEqual(result.execution_records[0]["status"], "failed")
+        self.assertEqual(result.execution_records[0]["status"], "invalid_args")
 
     def test_failed_step_stops_following_steps(self):
         client = FakeClient(['{"type":"tool_plan","steps":[{"tool":"echo","arguments":{"bad":"x"}},{"tool":"echo","arguments":{"value":"second"}}]}'])
         engine = IntelligenceEngine(client, self.registry, self.actions, self.permissions)
         result = engine.process("Run plan", [{"role":"user","content":"Run plan"}])
+        self.assertFalse(result.success)
+        self.assertEqual(result.outcome, "failed")
         self.assertEqual(self.calls, [])
-        self.assertEqual(len(result.execution_records), 1)
+        self.assertEqual(len(result.execution_records), 2)
+        self.assertEqual(result.execution_records[0]["status"], "invalid_args")
+        self.assertEqual(result.execution_records[1]["status"], "blocked")
+        self.assertEqual(result.execution_records[1]["failure_kind"], "dependency")
 
 
 class CoreIntegrationTests(unittest.TestCase):

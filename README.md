@@ -89,3 +89,21 @@ python -m assistant.main
 - Remember facts after you approve them; `forget that ...` deletes them.
 - `I finished learning ...` moves a fact into the past.
 - Open apps, search file names and set reminders on macOS, each with your approval.
+
+## Voice (push-to-talk)
+
+Use a Python 3.12 environment on an Apple Silicon Mac:
+
+```bash
+brew install python@3.12 whisper-cpp
+python3.12 -m venv .venv-voice
+source .venv-voice/bin/activate
+pip install -r requirements-voice.txt
+mkdir -p ~/.shwan/models
+curl -L -o ~/.shwan/models/ggml-small.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin
+python -m assistant.main
+```
+
+Type `/voice`, press Enter, speak, then press Enter again. Recordings are deleted
+after transcription. Memory and action approvals are typed.
+The voice model downloads from Hugging Face on first use.

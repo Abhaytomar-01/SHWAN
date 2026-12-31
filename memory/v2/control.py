@@ -7,7 +7,7 @@ from .normalization import normalize_text, tokens
 
 def is_current(record, now=None):
     status = record.get("status") or "current"
-    if status in ("past", "archived"):
+    if status in ("past", "archived", "soft_deleted", "superseded"):
         return False
     if status.startswith("temporary:"):
         try:
@@ -44,8 +44,9 @@ def mentions(record, target):
     value = normalize_text(record.get("value") or "").rstrip(".")
     if value and re.search(rf"(?<![\w+#]){re.escape(value)}(?![\w+#])", wanted):
         return True
-    words = tokens(target)
-    return bool(words) and words <= tokens(record.get("content") or "")
+    words = {w.rstrip(".") for w in tokens(target)}
+    content_words = {w.rstrip(".") for w in tokens(record.get("content") or "")}
+    return bool(words) and words <= content_words
 
 
 def conflicts(fact, records):

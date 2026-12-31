@@ -1,6 +1,50 @@
-"""Bounded conversation context for the intelligence engine."""
+"""Bounded conversation context and session-only task reference state."""
 
 from copy import deepcopy
+from typing import Any
+
+
+class SessionTaskContext:
+    """In-memory conversational references for follow-up turns.
+
+    Kept separate from personal long-term memory so ordinary conversation
+    transcripts and transient tool results are never auto-saved.
+    """
+
+    def __init__(self, max_artifacts: int = 8):
+        self.max_artifacts = max(1, int(max_artifacts))
+        self.active_task_id: str | None = None
+        self.last_objective: str = ""
+        self.pending_clarification: str | None = None
+        self.recent_artifacts: list[dict[str, Any]] = []
+
+    def record_task(self, task_id: str, objective: str, artifacts: dict[str, Any] | None = None) -> None:
+        self.active_task_id = task_id
+        self.last_objective = objective[:500]
+        if artifacts:
+            for key, value in artifacts.items():
+                summary = {
+                    "ref": f"{task_id}:{key}",
+                    "subtask_id": key,
+                    "data": deepcopy(value),
+                }
+                self.recent_artifacts.append(summary)
+            self.recent_artifacts = self.recent_artifacts[-self.max_artifacts:]
+
+    def prompt_summary(self) -> dict[str, Any] | None:
+        if not self.active_task_id and not self.recent_artifacts:
+            return None
+        return {
+            "active_task_id": self.active_task_id,
+            "last_objective": self.last_objective,
+            "recent_artifacts": deepcopy(self.recent_artifacts[-4:]),
+        }
+
+    def clear(self) -> None:
+        self.active_task_id = None
+        self.last_objective = ""
+        self.pending_clarification = None
+        self.recent_artifacts.clear()
 
 
 class ConversationContext:

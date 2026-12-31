@@ -7,14 +7,16 @@ import re
 
 from .control import is_current
 from .normalization import normalize_text
+from .importance import prioritize_facts
+from .statements import explicit_user_name
 
 TYPES = {"personal", "preference", "goal", "project", "learning", "temporary"}
 ATTRIBUTE_ALIASES = {"studying": "learning", "study": "learning",
                      "building": "project", "working on": "project"}
 RECALL_WORDS = {
-    "learning": r"learning|studying|study",
-    "project": r"project|projects|building|working on",
-    "goal": r"goal|goals",
+    "learning": r"learning|studying|study|studies|learning about|taking a course",
+    "project": r"project|projects|building|working on|developing|creating",
+    "goal": r"goal|goals|aim|aims|aiming for|trying to achieve|hoping to achieve|objective",
     "name": r"my name|who am i",
 }
 
@@ -62,6 +64,10 @@ def propose_facts(client, message, limit=5):
         value, quote = value.strip(), quote.strip()
         attribute = normalize_text(attribute).replace("favorite", "favourite")
         attribute = ATTRIBUTE_ALIASES.get(attribute, attribute)
+        if attribute == "name":
+            declared_name = explicit_user_name(message)
+            if not declared_name or value.casefold() != declared_name.casefold():
+                continue
         if (kind not in TYPES or len(attribute) > 40 or len(value) > 100
                 or quote.casefold() not in source or value.casefold() not in quote.casefold()):
             continue
@@ -69,7 +75,7 @@ def propose_facts(client, message, limit=5):
         if key not in seen:
             seen.add(key)
             facts.append({"type": kind, "attribute": attribute, "value": value, "quote": quote})
-    return facts[:limit]
+    return prioritize_facts(facts)[:limit]
 
 
 def is_saved(fact, records):

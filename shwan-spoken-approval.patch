@@ -1,0 +1,257 @@
+diff --git a/assistant/main.py b/assistant/main.py
+index 4ff5987..d7980b5 100644
+--- a/assistant/main.py
++++ b/assistant/main.py
+@@ -31,6 +31,7 @@ from assistant.development import (
+ )
+ from assistant.model_settings import get_chat_model
+ from assistant.voice import session as voice_session
++from assistant.voice import confirm as voice_confirm
+ from assistant.intelligence.ollama_client import OllamaClient
+ from memory.v2.capture import should_propose, propose_facts, is_saved, recall, replaced_by
+ from memory.v2.control import (
+@@ -1059,6 +1060,18 @@ def approved(prompt):
+         return False
+ 
+ 
++def approved_to_save(typed_prompt, spoken_question):
++    """Memory saves are asked aloud in voice mode, otherwise typed.
++
++    Actions and deletions never use this: they stay typed.
++    """
++
++    if voice_confirm.ask:
++        return voice_confirm.ask(spoken_question)
++
++    return approved(typed_prompt)
++
++
+ def capture_memories(message):
+     """Propose facts. Save or replace only what the user approves.
+ 
+@@ -1088,7 +1101,10 @@ def capture_memories(message):
+ 
+             print()
+ 
+-            if not approved(f"Remember this? {fact['attribute']}: {fact['value']}"):
++            if not approved_to_save(
++                f"Remember this? {fact['attribute']}: {fact['value']}",
++                f"Abhay, should I save this? {fact['attribute']}: {fact['value']}"
++            ):
+                 rejected_proposals.add(key)
+                 print("Not saved.")
+                 continue
+@@ -1100,7 +1116,10 @@ def capture_memories(message):
+             if clashes:
+                 old_values = ", ".join(r["value"] for r in clashes)
+ 
+-                if not approved(f"Replace {old_values} with {fact['value']}?"):
++                if not approved_to_save(
++                    f"Replace {old_values} with {fact['value']}?",
++                    f"Should I replace {old_values} with {fact['value']}?"
++                ):
+                     print("Kept the old one. The new one was not saved.")
+                     continue
+ 
+@@ -1108,7 +1127,10 @@ def capture_memories(message):
+ 
+             else:
+                 for old in replaced_by(fact, records, message):
+-                    if approved(f"Have you stopped learning {old['value']}?"):
++                    if approved_to_save(
++                        f"Have you stopped learning {old['value']}?",
++                        f"Have you stopped learning {old['value']}?"
++                    ):
+                         to_replace.append(old)
+ 
+             status = (
+@@ -1613,6 +1635,11 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
+                 return remember_origin_exchange(f"I already remember your {kind}'s name.")
+             if existing:
+                 return f"I have a different name saved for your {kind}. Please review /structured."
++            if not approved_to_save(
++                f"Remember this? {attribute}: {name}",
++                f"Abhay, should I save your {kind}'s name, {name}?"
++            ):
++                return "Okay, I won't save it."
+             save_memory(
+                 "personal", user_input, embedding=None, memory_type="personal",
+                 subject=kind, status="current", attribute=attribute, value=name,
+@@ -1631,6 +1658,11 @@ def _handle_message(core, messages, user_input, *, reply_language=None):
+                 return remember_origin_exchange("I already remember that naming detail.")
+             if existing:
+                 return "I have a different naming detail saved. Please review it in /structured."
++            if not approved_to_save(
++                f"Remember this about my name? {origin}",
++                "Abhay, should I save this story about my name?"
++            ):
++                return "Okay, I won't save it."
+             save_memory(
+                 "general", f"I named you {origin}", embedding=None,
+                 memory_type="personal", subject="SHWAN", status="current",
+diff --git a/assistant/voice/confirm.py b/assistant/voice/confirm.py
+new file mode 100644
+index 0000000..f12f136
+--- /dev/null
++++ b/assistant/voice/confirm.py
+@@ -0,0 +1,34 @@
++"""Spoken yes/no approval for saving memories. Silence or doubt means no."""
++import re
++
++YES = re.compile(
++    r"(?:yes|yeah|yep|haan|haa|han|ha|हाँ|हां|जी हाँ|जी हां)"
++    r"(?: (?:yes|please|save it|save this|you can|save kar lo|kar lo))?|"
++    r"(?:save it|save this|save kar lo)"
++)
++
++# Set only while a voice session is running: ask(question) -> bool
++ask = None
++
++
++def is_yes(text):
++    words = " ".join(re.sub(r"[.,!?।]", " ", text.casefold()).split())
++    return bool(YES.fullmatch(words))
++
++
++def make_asker(speaker, language, record, transcribe):
++    def asker(question):
++        print(f"\nSHWAN: {question} (say yes or no)")
++        try:
++            if speaker:
++                # Playback finishes before the microphone opens.
++                speaker.speak(question, language="en")
++            pcm = record(wait_seconds=8, silence_seconds=1.2)
++            heard = transcribe(pcm, language).strip() if pcm else ""
++        except (Exception, KeyboardInterrupt) as error:
++            print(f"[Could not hear an answer: {type(error).__name__}]")
++            return False
++        print(f"You said: {heard or '(nothing)'}")
++        return is_yes(heard)
++
++    return asker
+diff --git a/assistant/voice/session.py b/assistant/voice/session.py
+index c1166a5..7be2bf7 100644
+--- a/assistant/voice/session.py
++++ b/assistant/voice/session.py
+@@ -2,7 +2,7 @@
+ import tempfile
+ from pathlib import Path
+ 
+-from . import audio, stt, tts
++from . import audio, confirm, stt, tts
+ from assistant.voice_language import default_language, reply_language
+ 
+ 
+@@ -22,6 +22,22 @@ def run(handle, is_exit, *, hands_free=False):
+         speaker = None
+ 
+     language = default_language()
++
++    def ask(question):
++        from . import handsfree
++        asker = confirm.make_asker(
++            speaker, language, handsfree.record_utterance, handsfree.transcribe_pcm
++        )
++        return asker(question)
++
++    confirm.ask = ask
++    try:
++        _listen(handle, is_exit, speaker, language, hands_free)
++    finally:
++        confirm.ask = None
++
++
++def _listen(handle, is_exit, speaker, language, hands_free):
+     if hands_free:
+         from . import handsfree
+         try:
+diff --git a/tests/test_origin_followup.py b/tests/test_origin_followup.py
+index d942329..fd98bc9 100644
+--- a/tests/test_origin_followup.py
++++ b/tests/test_origin_followup.py
+@@ -24,5 +24,11 @@ class OriginFollowupTests(unittest.TestCase):
+         self.assertFalse(is_origin_followup("Why?", [{"role": "user", "content": "What time is it?"}]))
+ 
+ 
++def setUpModule():
++    patcher = patch.object(app, "approved_to_save", return_value=True)
++    patcher.start()
++    unittest.addModuleCleanup(patcher.stop)
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/tests/test_relationship_recall.py b/tests/test_relationship_recall.py
+index 5580c31..03760c3 100644
+--- a/tests/test_relationship_recall.py
++++ b/tests/test_relationship_recall.py
+@@ -29,5 +29,11 @@ class RelationshipRecallTests(unittest.TestCase):
+         self.assertEqual(len(records), 1)
+ 
+ 
++def setUpModule():
++    patcher = patch.object(app, "approved_to_save", return_value=True)
++    patcher.start()
++    unittest.addModuleCleanup(patcher.stop)
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/tests/test_spoken_approval.py b/tests/test_spoken_approval.py
+new file mode 100644
+index 0000000..87835f8
+--- /dev/null
++++ b/tests/test_spoken_approval.py
+@@ -0,0 +1,36 @@
++import unittest
++from unittest.mock import patch
++
++import assistant.main as app
++from assistant.voice import confirm
++
++
++class SpokenApprovalTests(unittest.TestCase):
++    def test_only_a_clear_yes_counts(self):
++        for text in ("Yes.", "yeah, save it", "Haan", "हाँ"):
++            self.assertTrue(confirm.is_yes(text), text)
++        for text in ("", "no", "yes or no", "yes but don't", "maybe", "I said yesterday"):
++            self.assertFalse(confirm.is_yes(text), text)
++
++    def test_silence_means_no(self):
++        ask = confirm.make_asker(None, "en", lambda **kwargs: None, lambda *a: "yes")
++        self.assertFalse(ask("Save?"))
++
++    def test_partner_name_is_not_saved_without_yes(self):
++        with patch.object(app, "current_records", return_value=[]), \
++             patch.object(app, "save_memory") as save, \
++             patch.object(confirm, "ask", lambda question: False):
++            app._handle_message(None, [], "My girlfriend's name is Asha.")
++        save.assert_not_called()
++
++    def test_voice_yes_saves(self):
++        with patch.object(app, "current_records", return_value=[]), \
++             patch.object(app, "save_memory") as save, \
++             patch.object(confirm, "ask", lambda question: True), \
++             patch("builtins.input", side_effect=AssertionError("asked by typing")):
++            app._handle_message(None, [], "My girlfriend's name is Asha.")
++        save.assert_called_once()
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_statements.py b/tests/test_statements.py
+index 088245b..4f50f46 100644
+--- a/tests/test_statements.py
++++ b/tests/test_statements.py
+@@ -40,5 +40,11 @@ class StatementTests(unittest.TestCase):
+             self.assertIn("don't know", app._handle_message(None, [], "Why are you named SHWAN?"))
+ 
+ 
++def setUpModule():
++    patcher = patch.object(app, "approved_to_save", return_value=True)
++    patcher.start()
++    unittest.addModuleCleanup(patcher.stop)
++
++
+ if __name__ == "__main__":
+     unittest.main()

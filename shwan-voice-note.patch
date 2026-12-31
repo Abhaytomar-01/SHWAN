@@ -1,0 +1,50 @@
+diff --git a/tests/test_voice_app_approval.py b/tests/test_voice_app_approval.py
+index a3e8b61..212029c 100644
+--- a/tests/test_voice_app_approval.py
++++ b/tests/test_voice_app_approval.py
+@@ -35,11 +35,16 @@ class VoiceAppApprovalTests(unittest.TestCase):
+             grant = core.action_engine.request_approval("open_app", {"name": "Safari"})
+         self.assertIsNotNone(grant)
+ 
++    def test_spoken_yes_writes_note(self):
++        questions, runs = self.say("open notepad and write hello", True)
++        self.assertEqual(questions, ["Should I write this in TextEdit: hello?"])
++        self.assertEqual(runs, 1)
++
+     def test_other_actions_stay_typed(self):
+         core = SHWANCore(ollama_client=object())
+         with patch.object(confirm, "ask", side_effect=AssertionError("asked by voice")), \
+              patch("builtins.input", return_value="no"):
+-            self.assertIsNone(core.action_engine.request_approval("write_note", {"text": "x"}))
++            self.assertIsNone(core.action_engine.request_approval("set_reminder", {"title": "x"}))
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/tools/approval.py b/tools/approval.py
+index 183b881..4f50e1b 100644
+--- a/tools/approval.py
++++ b/tools/approval.py
+@@ -81,11 +81,18 @@ class ApprovalManager:
+         except (TypeError, ValueError):
+             raise ValueError("Action arguments cannot be safely serialized.")
+ 
+-        # In voice mode, opening an app is approved by voice. Everything
+-        # else (writing, reminders, deleting) is still typed.
+-        if tool_name == "open_app" and permission_level == PermissionLevel.RESTRICTED \
+-                and voice_confirm.ask:
+-            if not voice_confirm.ask(f"Should I open {arguments.get('name')}?"):
++        # In voice mode, opening an app and writing a new note are approved
++        # by voice. Reminders, searches and deletions are still typed.
++        if tool_name in ("open_app", "write_note") \
++                and permission_level == PermissionLevel.RESTRICTED and voice_confirm.ask:
++            if tool_name == "open_app":
++                question = f"Should I open {arguments.get('name')}?"
++            else:
++                text = str(arguments.get("text", ""))
++                print(f"\nText to write:\n{text}")
++                question = (f"Should I write this in TextEdit: {text}?" if len(text) <= 150
++                            else "Should I write the text shown on screen in TextEdit?")
++            if not voice_confirm.ask(question):
+                 print("Action rejected.")
+                 return None
+             return self._issue_grant(tool_name, request_hash, permission_level)

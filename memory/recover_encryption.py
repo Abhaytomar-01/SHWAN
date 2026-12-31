@@ -4,6 +4,10 @@ import keyring
 
 from pathlib import Path
 from cryptography.fernet import Fernet, InvalidToken
+from memory.authorization import request_memory_write_approval, consume_memory_write_grant
+from memory.database import connect_db_readonly
+from security.audit import record_security_event
+from security.sqlite_guard import open_exclusive_backup_file, open_writable_sqlite
 
 
 DATABASE_PATH = Path(__file__).resolve().parent / "memory.db"
@@ -62,51 +66,65 @@ def decrypt_all_layers(value, cipher):
     return value, layers
 
 
-def create_backup():
+def _open_secure_db(path: Path) -> sqlite3.Connection:
+    return open_writable_sqlite(
+        path,
+        allow_create=False,
+        enforce_mode=0o600,
+        label="Database",
+        sqlite_connect=sqlite3.connect,
+    )
 
-    if BACKUP_PATH.exists():
-        raise FileExistsError(
-            f"Backup already exists: {BACKUP_PATH}\n"
-            "Do not overwrite it. Rename it or choose another backup name."
-        )
 
-    source = sqlite3.connect(DATABASE_PATH)
-
+def _create_backup():
+    open_exclusive_backup_file(BACKUP_PATH, mode=0o600)
     try:
-        backup = sqlite3.connect(BACKUP_PATH)
-
+        source = connect_db_readonly(DATABASE_PATH)
         try:
-            source.backup(backup)
-
-            result = backup.execute(
-                "PRAGMA integrity_check"
-            ).fetchone()[0]
-
-            if result != "ok":
-                raise RuntimeError(
-                    f"Backup integrity check failed: {result}"
-                )
-
+            backup = _open_secure_db(BACKUP_PATH)
+            try:
+                source.backup(backup)
+                result = backup.execute("PRAGMA integrity_check").fetchone()[0]
+                if result != "ok":
+                    raise RuntimeError(
+                        f"Backup integrity check failed: {result}"
+                    )
+            finally:
+                backup.close()
         finally:
-            backup.close()
-
-    finally:
-        source.close()
+            source.close()
+    except Exception:
+        try:
+            BACKUP_PATH.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
     print(f"Backup created and verified: {BACKUP_PATH}")
 
 
-def recover_database():
+def recover_database(*, authorization=None):
+
+    request = {"operation": "re_encrypt_memory_fields", "database": "primary"}
+    if not consume_memory_write_grant(authorization, "encryption_recovery", request):
+        record_security_event("authorization_denied", operation="encryption_recovery",
+                              decision="denied", reason_code="missing_or_invalid_grant",
+                              source="encryption_recovery")
+        raise PermissionError("A one-use authorization is required for encryption recovery.")
 
     if not DATABASE_PATH.exists():
         raise FileNotFoundError(DATABASE_PATH)
 
     cipher = get_existing_cipher()
+    record_security_event("maintenance_started", operation="encryption_recovery",
+                          request_id=authorization.request_id,
+                          grant_id=authorization.grant_id, decision="started",
+                          source=authorization.source)
 
     # Create a verified backup before modifying anything.
-    create_backup()
+    _create_backup()
 
-    connection = sqlite3.connect(DATABASE_PATH)
+    connection = _open_secure_db(DATABASE_PATH)
 
     try:
 
@@ -202,7 +220,16 @@ def recover_database():
                 memory_id
             ))
 
+        record_security_event("memory_write_commit_pending", operation="encryption_recovery",
+                              request_id=authorization.request_id,
+                              grant_id=authorization.grant_id, decision="pending",
+                              source=authorization.source)
         connection.commit()
+
+        record_security_event("maintenance_completed", operation="encryption_recovery",
+                              request_id=authorization.request_id,
+                              grant_id=authorization.grant_id, decision="success",
+                              source=authorization.source)
 
         print("\nRecovery completed successfully.")
         print(f"Records recovered: {len(recovered)}")
@@ -220,6 +247,11 @@ def recover_database():
 
     except Exception:
         connection.rollback()
+        record_security_event("maintenance_failed", operation="encryption_recovery",
+                              request_id=authorization.request_id,
+                              grant_id=authorization.grant_id,
+                              decision="failed", reason_code="recovery_exception",
+                              source=authorization.source)
         raise
 
     finally:
@@ -229,7 +261,16 @@ def recover_database():
 if __name__ == "__main__":
 
     try:
-        recover_database()
+        request = {"operation": "re_encrypt_memory_fields", "database": "primary"}
+        authorization = request_memory_write_approval(
+            "encryption_recovery", request,
+            "Run memory encryption recovery? This creates a private local backup, then rewrites encrypted fields using the existing Keychain key.",
+            strong=True, source="explicit_local_command",
+        )
+        if authorization is None:
+            print("Encryption recovery cancelled.")
+        else:
+            recover_database(authorization=authorization)
 
     except Exception as error:
         print(f"\nRECOVERY STOPPED: {error}")

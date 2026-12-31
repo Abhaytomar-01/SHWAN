@@ -13,6 +13,7 @@ class ToolSelector:
                 "description": tool.description,
                 "parameters": tool.parameters,
                 "permission": tool.permission_level.value,
+                "risk": tool.risk.value if tool.risk else None,
             })
         return tools
 
