@@ -1243,10 +1243,14 @@ def get_memory_history(
         has_mem_sens = "sensitivity" in mem_cols
         has_hist_sens = "old_sensitivity" in hist_cols and "new_sensitivity" in hist_cols
 
-        # Fail closed when sensitivity metadata exists in schema:
-        # missing/deleted/purged parent or non-normal/malformed parent sensitivity
-        # requires a valid single-use sensitive-history authorization grant.
-        if has_mem_sens and not allow_sensitive:
+        # Fail closed conservatively whenever sensitivity cannot be established:
+        # - Legacy v0/v2 schemas lacking sensitivity columns
+        # - Partially migrated schemas lacking old_sensitivity/new_sensitivity
+        # - Missing/deleted/purged parent records
+        # - Non-normal or malformed parent sensitivity metadata
+        if not allow_sensitive:
+            if not has_mem_sens or not has_hist_sens:
+                return []
             parent = cursor.execute(
                 "SELECT sensitivity FROM memories WHERE id = ?", (mid,)
             ).fetchone()

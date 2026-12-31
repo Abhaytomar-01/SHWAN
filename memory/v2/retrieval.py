@@ -111,6 +111,8 @@ class UnifiedRetrievalResult:
     clarification_needed: bool = False
     ambiguous_projects: tuple[str, ...] = ()
     resolved_project_ids: tuple[str, ...] = ()
+    conflict_detected: bool = False
+    conflicting_attributes: tuple[str, ...] = ()
 
 
 def _parse_iso(value: str | None) -> datetime | None:
@@ -475,8 +477,42 @@ def retrieve_unified(
 
     # Deterministic tie-breaking: score desc, confidence desc, type, item_id asc.
     hits.sort(key=lambda h: (-h.score, -h.confidence, h.item_type, h.item_id))
+
+    # Detect contradictory active single-valued attributes (e.g. name, favourite *).
+    # Suppress conflicting records so contradictory facts never silently enter LLM context.
+    mem_by_id = {str(m.get("id", "")): m for m in memories}
+    attr_values: dict[tuple[str | None, str], dict[str, list[int]]] = {}
+    for idx, hit in enumerate(hits):
+        if hit.item_type != "memory":
+            continue
+        rec = mem_by_id.get(hit.item_id)
+        if not rec:
+            continue
+        norm_attr = normalize_text(rec.get("attribute") or "")
+        norm_val = normalize_text(rec.get("value") or "")
+        if not norm_attr or not norm_val:
+            continue
+        if norm_attr == "name" or norm_attr.startswith("favourite "):
+            key = (hit.project_id, norm_attr)
+            attr_values.setdefault(key, {}).setdefault(norm_val, []).append(idx)
+
+    conflicted_indices: set[int] = set()
+    conflicting_attrs: list[str] = []
+    for (_, attr_name), val_map in attr_values.items():
+        if len(val_map) > 1:
+            conflicting_attrs.append(attr_name)
+            for idxs in val_map.values():
+                conflicted_indices.update(idxs)
+
+    if conflicted_indices:
+        filtered_hits = [h for i, h in enumerate(hits) if i not in conflicted_indices]
+    else:
+        filtered_hits = hits
+
     return UnifiedRetrievalResult(
-        hits=tuple(hits[:limit]),
+        hits=tuple(filtered_hits[:limit]),
         clarification_needed=False,
         resolved_project_ids=resolution.project_ids,
+        conflict_detected=bool(conflicting_attrs),
+        conflicting_attributes=tuple(sorted(set(conflicting_attrs))),
     )

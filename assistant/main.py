@@ -1036,7 +1036,7 @@ def get_unified_context_memories(question, limit=5, *, active_project_id=None):
         return [], UnifiedRetrievalResult()
 
     records = current_records()
-    allowed_ids = {r["id"] for r in records}
+    allowed_ids = {r.get("id") for r in records if r.get("id") is not None}
     try:
         episodes = get_episodes()
     except Exception:
@@ -1241,7 +1241,8 @@ def handle_memory_lifecycle(message, *, messages=None):
         if not eps:
             return "I don't have any saved task-outcome episodes yet."
         latest = eps[0]
-        outcome = str((latest.get("provenance") or {}).get("task_outcome") or "unknown")
+        from memory.v2.episodes import classify_episode_outcome
+        outcome = classify_episode_outcome(latest)
         return f"Last recorded task ({outcome}): {latest['summary']}"
 
     if intent.kind == "forget_project":
@@ -2411,6 +2412,26 @@ def _handle_message(core, messages, user_input, *, reply_language=None, source="
         return None
 
     # ------------------------------------------------------------------
+    # Authoritative Unified Memory 2.0 context retrieval (single pass)
+    # ------------------------------------------------------------------
+    _unified_prefetched = None
+    if (
+        needs_personal_context(user_input)
+        and get_context_memories is _DEFAULT_GET_CONTEXT_MEMORIES
+    ):
+        _unified_prefetched = get_unified_context_memories(user_input)
+        if _unified_prefetched[1].clarification_needed:
+            names = ", ".join(_unified_prefetched[1].ambiguous_projects)
+            clarify = f"I found multiple matching projects ({names}). Which one do you mean?"
+            messages.append({"role": "user", "content": user_input})
+            messages.append({
+                "role": "assistant",
+                "content": clarify,
+                "pending_request": user_input,
+            })
+            return clarify
+
+    # ------------------------------------------------------------------
     # Structured memory exact recall — record to history
     # ------------------------------------------------------------------
     reply = answer_from_facts(user_input)
@@ -2458,6 +2479,8 @@ def _handle_message(core, messages, user_input, *, reply_language=None, source="
     if get_context_memories is not _DEFAULT_GET_CONTEXT_MEMORIES:
         context_lines = get_context_memories(user_input)
         unified_result = None
+    elif _unified_prefetched is not None:
+        context_lines, unified_result = _unified_prefetched
     else:
         context_lines, unified_result = get_unified_context_memories(user_input)
     if unified_result is not None and unified_result.clarification_needed:

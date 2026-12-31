@@ -89,7 +89,16 @@ class SecurityFoundationTests(unittest.TestCase):
         updates = ((memory_id, "past"),)
         status_grant = self._approve("update_memory_statuses", {"updates": updates})
         self.assertTrue(update_memory_statuses(updates, authorization=status_grant))
-        history = database.get_memory_history(memory_id)
+        # Unclassified legacy v2 history fails closed without strong authorization.
+        self.assertEqual(database.get_memory_history(memory_id), [])
+        hist_grant = self._approve(
+            "read_sensitive_memory",
+            {"memory_id": memory_id, "scope": "sensitive_memory_history_read"},
+            resource_id=memory_id, strong=True,
+        )
+        history = database.get_memory_history(
+            memory_id, sensitive_access_authorization=hist_grant
+        )
         self.assertEqual(len(history), 1)
         self.assertEqual(history[0]["old_status"], "current")
         self.assertEqual(history[0]["new_status"], "past")

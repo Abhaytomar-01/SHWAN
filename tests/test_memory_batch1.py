@@ -153,7 +153,14 @@ class MemoryBatch1Tests(unittest.TestCase):
         self.assertEqual(rec["attribute"], "favourite language")
         self.assertEqual(rec["value"], "C++")
         self.assertEqual(rec["source"], "user_chat")
-        hist = database.get_memory_history(mid)[0]
+        # Legacy v2 history has no sensitivity column -> fails closed without strong grant.
+        self.assertEqual(database.get_memory_history(mid), [])
+        hgrant1 = self._approve(
+            "read_sensitive_memory",
+            {"memory_id": mid, "scope": "sensitive_memory_history_read"},
+            resource_id=mid, strong=True,
+        )
+        hist = database.get_memory_history(mid, sensitive_access_authorization=hgrant1)[0]
         self.assertEqual(hist["old_attribute"], "favourite language")
         self.assertEqual(hist["new_attribute"], "favourite language")
         self.assertEqual(hist["request_id"], grant1.request_id)
@@ -195,7 +202,12 @@ class MemoryBatch1Tests(unittest.TestCase):
         self.assertIsNone(rec3["attribute"])
         self.assertIsNone(rec3["value"])
         self.assertEqual(rec3["source"], "correction")  # omitted -> still preserved
-        hist3 = database.get_memory_history(mid)[0]
+        hgrant3 = self._approve(
+            "read_sensitive_memory",
+            {"memory_id": mid, "scope": "sensitive_memory_history_read"},
+            resource_id=mid, strong=True,
+        )
+        hist3 = database.get_memory_history(mid, sensitive_access_authorization=hgrant3)[0]
         self.assertEqual(hist3["old_value"], "Rust")
         self.assertIsNone(hist3["new_value"])
 

@@ -372,6 +372,84 @@ class MemoryHistoryAndAcceptanceTests(unittest.TestCase):
             self.assertNotIn("SENS-PROMPT-111", prompt)
             self.assertNotIn("REST-PROMPT-222", prompt)
 
+    def test_unified_retrieval_suppresses_contradictions_and_prefetches_before_legacy(self):
+        self._init_v3()
+        p1 = memory_service.save_project(
+            "AI Assistant SHWAN", "Local voice agent",
+            authorization=self._approve("save_project", {
+                "name": "AI Assistant SHWAN", "description": "Local voice agent",
+                "status": "active", "metadata": {}, "project_id": None,
+            }),
+        )
+        memory_service.save_project(
+            "AI Baking Assistant", "Sourdough timer",
+            authorization=self._approve("save_project", {
+                "name": "AI Baking Assistant", "description": "Sourdough timer",
+                "status": "active", "metadata": {}, "project_id": None,
+            }),
+        )
+        self._save_mem("SHWAN runs locally.", category="project", memory_type="project",
+                       subject="SHWAN", project_id=p1)
+        # Contradictory single-valued attribute facts.
+        self._save_mem("My favourite game is GTA V.", attribute="favourite game", value="GTA V")
+        self._save_mem("My favourite game is Portal.", attribute="favourite game", value="Portal")
+
+        res = memory_service.retrieve_memories_unified("What is my favourite game?")
+        self.assertTrue(res.conflict_detected)
+        self.assertIn("favourite game", res.conflicting_attributes)
+        self.assertFalse(any("GTA V" in h.content or "Portal" in h.content for h in res.hits))
+
+        # Ambiguous project request MUST short-circuit BEFORE answer_from_facts & LLM.
+        fake_client = MagicMock()
+        core = SHWANCore(
+            ollama_client=fake_client,
+            policy=AutonomyPolicy(AutonomyMode.CONTROLLED, path=self.root / "policy.json"),
+        )
+        with patch.object(app, "answer_from_facts", side_effect=AssertionError("legacy ran first")), \
+             patch.object(app, "generate_local_memory_answer", side_effect=AssertionError("legacy semantic ran")):
+            reply = app._handle_message(core, [], "What is my AI assistant project?")
+        self.assertIn("multiple matching projects", reply.casefold())
+        fake_client.chat_json.assert_not_called()
+
+        # Unified retrieval failure never silently falls back to legacy retrieval.
+        with patch.object(app, "retrieve_memories_unified", side_effect=RuntimeError("boom")), \
+             patch.object(app, "retrieve_relevant_memories", return_value=[]):
+            lines, failed = app.get_unified_context_memories("What is my favourite game?")
+        self.assertEqual(lines, [])
+        self.assertEqual(failed.hits, ())
+
+    def test_partial_schema_history_fails_closed_without_grant(self):
+        # Schema v2 DB has memories & memory_history WITHOUT sensitivity columns.
+        memory_service.initialize_memory_store()
+        mid = memory_service.save_memory(
+            "personal", "Legacy private note.", None, "personal", "note",
+            "current", "note", "private", "test",
+            authorization=self._approve("save_memory", dict(
+                category="personal", content="Legacy private note.", embedding=None,
+                memory_type="personal", subject="note", status="current",
+                attribute="note", value="private", source="test",
+            )),
+        )
+        upd_req = dict(
+            memory_id=mid, new_category="personal", new_content="Updated legacy note.",
+            new_embedding=[0.1], memory_type="personal", subject="note", status="current",
+        )
+        memory_service.update_memory_with_history(
+            mid, "personal", "Updated legacy note.", [0.1], "personal", "note", "current",
+            authorization=self._approve("update_memory_with_history", upd_req, resource_id=mid, strong=True),
+        )
+        # Without strong grant: MUST return [] (never assume unclassified legacy history is normal).
+        self.assertEqual(database.get_memory_history(mid), [])
+        # With strong resource-bound grant: succeeds once.
+        grant = self._approve(
+            "read_sensitive_memory",
+            {"memory_id": mid, "scope": "sensitive_memory_history_read"},
+            resource_id=mid, strong=True,
+        )
+        rows = database.get_memory_history(mid, sensitive_access_authorization=grant)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["old_content"], "Legacy private note.")
+
 
 if __name__ == "__main__":
     unittest.main()
