@@ -60,6 +60,20 @@ def classify_lifecycle_intent(message: str) -> MemoryLifecycleIntent | None:
             is_broad_delete=True,
         )
 
+    # Explicit restore of a soft-deleted/archived/superseded memory by ID.
+    m = re.fullmatch(
+        r"(?:please\s+)?(?:restore|unarchive|undo\s+archiving)\s+(?:memory\s+|id\s+)?(\d+)[.!]*\s*",
+        text,
+        re.IGNORECASE,
+    )
+    if m:
+        return MemoryLifecycleIntent(
+            "restore_memory",
+            target=m.group(1),
+            requires_explicit_confirmation=True,
+            is_broad_delete=False,
+        )
+
     # Explicit soft-delete / archive request (preserves history).
     m = re.fullmatch(
         r"(?:please\s+)?(?:soft[\s-]delete|archive)\s+"

@@ -19,7 +19,7 @@ from memory.service import (
     update_memory_statuses, purge_memories,
     update_memory_metadata_for_maintenance,
     update_memory_embedding_for_maintenance,
-    soft_delete_memory,
+    soft_delete_memory, restore_memory, resolve_memory_conflict,
     get_projects, get_episodes, get_memory_links,
     purge_project, save_episode, save_episode_with_task_link, create_memory_link,
     update_project, retrieve_memories_unified,
@@ -1152,6 +1152,36 @@ def handle_memory_lifecycle(message, *, messages=None):
     from memory.v2.lifecycle import classify_lifecycle_intent
     from memory.v2.projects import resolve_project
 
+    # Handle multi-turn pending conflict resolution (both text and voice).
+    if messages and messages[-1].get("pending_memory_action") == "resolve_conflict":
+        pending_conflict = messages[-1].get("pending_conflict") or {}
+        options = pending_conflict.get("options") or []
+        valid_ids = [int(o["id"]) for o in options if str(o.get("id", "")).isdigit()]
+        if re.fullmatch(r"\s*(?:cancel|never mind|stop|no)\s*[.!]?\s*", message or "", re.I):
+            return "Conflict resolution cancelled. Both memories remain unchanged."
+        m_keep = re.fullmatch(r"\s*(?:keep|choose|use|pick|memory)?\s*(\d+)\s*[.!]?\s*", message or "", re.I)
+        if m_keep and valid_ids:
+            chosen = int(m_keep.group(1))
+            if chosen not in valid_ids:
+                return f"Memory {chosen} is not one of the conflicting options ({', '.join(str(i) for i in valid_ids)})."
+            sup_ids = tuple(i for i in valid_ids if i != chosen)
+            req = {"keep_id": chosen, "supersede_ids": sup_ids}
+            grant = authorize_user_write(
+                "resolve_memory_conflict",
+                req,
+                f"Keep memory [{chosen}] and mark {', '.join(str(i) for i in sup_ids)} as superseded?",
+                spoken_prompt=f"Should I keep memory {chosen} and mark the conflicting one as superseded?",
+                resource_id=chosen,
+            )
+            if grant is None:
+                return "Conflict resolution cancelled. Nothing was changed."
+            try:
+                resolve_memory_conflict(chosen, sup_ids, authorization=grant)
+            except Exception as error:
+                print(f"[Conflict resolution failed: {type(error).__name__}]")
+                return "Could not resolve the conflict safely. Nothing was changed."
+            return f"Resolved conflict: kept memory {chosen} and superseded {', '.join(str(i) for i in sup_ids)}."
+
     # Handle multi-turn pending memory correction confirmation/application.
     if messages and messages[-1].get("pending_memory_action") == "correct":
         match = re.fullmatch(r"\s*(\d+)\s*[:=-]\s*(.+?)\s*", message or "")
@@ -1270,6 +1300,24 @@ def handle_memory_lifecycle(message, *, messages=None):
             return "Nothing was deleted."
         purge_project(pid, cascade_memories=True, cascade_episodes=True, authorization=grant)
         return f"Permanently deleted project '{label}' and its linked records."
+
+    if intent.kind == "restore_memory":
+        mid = int(intent.target)
+        grant = authorize_user_write(
+            "restore_memory",
+            {"memory_id": mid},
+            f"Restore memory [{mid}] back to active status?",
+            spoken_prompt=f"Should I restore memory {mid}?",
+            resource_id=mid,
+        )
+        if grant is None:
+            return "Nothing was restored."
+        try:
+            restored = restore_memory(mid, authorization=grant)
+        except Exception as error:
+            print(f"[Restore failed: {type(error).__name__}]")
+            return "Could not restore that memory."
+        return f"Restored memory {mid}." if restored else f"Memory {mid} could not be restored (not found or already active)."
 
     if intent.kind == "soft_delete":
         matches = [
@@ -2420,6 +2468,27 @@ def _handle_message(core, messages, user_input, *, reply_language=None, source="
         and get_context_memories is _DEFAULT_GET_CONTEXT_MEMORIES
     ):
         _unified_prefetched = get_unified_context_memories(user_input)
+        if _unified_prefetched[1].conflict_detected and _unified_prefetched[1].conflict_options:
+            opts = list(_unified_prefetched[1].conflict_options)
+            desc = "; ".join(
+                f"[{o['id']}] {o['attribute']}: {o['value']} ({o['source']}, {o['created_at']})"
+                for o in opts
+            )
+            clarify = (
+                f"I found conflicting saved facts: {desc}. "
+                "Which memory ID should I keep? Reply 'keep <id>' or 'cancel'."
+            )
+            messages.append({"role": "user", "content": user_input})
+            messages.append({
+                "role": "assistant",
+                "content": clarify,
+                "pending_memory_action": "resolve_conflict",
+                "pending_conflict": {
+                    "attributes": list(_unified_prefetched[1].conflicting_attributes),
+                    "options": opts,
+                },
+            })
+            return clarify
         if _unified_prefetched[1].clarification_needed:
             names = ", ".join(_unified_prefetched[1].ambiguous_projects)
             clarify = f"I found multiple matching projects ({names}). Which one do you mean?"

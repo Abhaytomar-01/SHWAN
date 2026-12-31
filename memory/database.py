@@ -986,11 +986,20 @@ def update_memory_statuses(updates, *, authorization=None):
                 raise LookupError("A memory selected for status update no longer exists.")
             new_values = dict(old_values, status=encrypt_value(status))
             snapshots.append((memory_id, old_values, new_values))
+        has_updated_at = "updated_at" in _table_columns(connection, "memories")
+        now_iso = None
+        if has_updated_at:
+            from memory.v2.schema_v3 import utc_now_iso
+            now_iso = utc_now_iso()
         for memory_id, old_values, new_values in snapshots:
             _append_memory_history(cursor, memory_id, old_values, new_values,
                                    authorization.request_id)
-            cursor.execute("UPDATE memories SET status = ? WHERE id = ?",
-                           (new_values["status"], memory_id))
+            if has_updated_at:
+                cursor.execute("UPDATE memories SET status = ?, updated_at = ? WHERE id = ?",
+                               (new_values["status"], now_iso, memory_id))
+            else:
+                cursor.execute("UPDATE memories SET status = ? WHERE id = ?",
+                               (new_values["status"], memory_id))
         _record_receipt(connection, authorization, "update_memory_statuses", None)
         _commit_authorized_write(connection, authorization, "update_memory_statuses", None)
         return True
@@ -1395,6 +1404,153 @@ def soft_delete_memory(memory_id, *, authorization=None):
         _record_receipt(connection, authorization, "soft_delete_memory", 1)
         _commit_authorized_write(connection, authorization, "soft_delete_memory", memory_id)
         return True
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+_RESTORABLE_STATUSES = frozenset({"soft_deleted", "archived", "past", "superseded"})
+
+
+def restore_memory(memory_id, *, authorization=None):
+    """Restore a soft-deleted/archived/superseded memory back to ``current``.
+
+    Requires explicit single-use authorization bound to ``memory_id`` and
+    preserves full history including sensitivity metadata.
+    """
+    mid = int(memory_id)
+    request = {"memory_id": mid}
+    _require_write_authorization(
+        authorization, "restore_memory", request, resource_id=mid
+    )
+    from memory.v2.schema_v3 import utc_now_iso
+
+    connection = _connect_db()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        replay, prior_flag = _prior_receipt(connection, authorization, "restore_memory")
+        if replay:
+            connection.commit()
+            return bool(prior_flag)
+        cursor = connection.cursor()
+        old_values = _fetch_memory_snapshot(cursor, mid)
+        if old_values is None:
+            connection.rollback()
+            return False
+        cur_status = (decrypt_value(old_values["status"]) or "").strip().casefold()
+        if cur_status not in _RESTORABLE_STATUSES:
+            connection.rollback()
+            return False
+        new_values = dict(old_values, status=encrypt_value("current"))
+        _append_memory_history(cursor, mid, old_values, new_values, authorization.request_id)
+        if "updated_at" in _table_columns(connection, "memories"):
+            cursor.execute(
+                "UPDATE memories SET status = ?, updated_at = ? WHERE id = ?",
+                (new_values["status"], utc_now_iso(), mid),
+            )
+        else:
+            cursor.execute(
+                "UPDATE memories SET status = ? WHERE id = ?",
+                (new_values["status"], mid),
+            )
+        _record_receipt(connection, authorization, "restore_memory", 1)
+        _commit_authorized_write(connection, authorization, "restore_memory", mid)
+        return True
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def resolve_memory_conflict(keep_id, supersede_ids, *, authorization=None):
+    """Atomically resolve a conflict between active memories in ONE transaction.
+
+    Marks each ID in ``supersede_ids`` as ``superseded``, records history
+    (preserving sensitivity), and creates ``supersedes`` links from ``keep_id``
+    to each superseded ID. Rolls back completely on any error.
+    """
+    keep_mid = int(keep_id)
+    sup_mids = tuple(dict.fromkeys(int(x) for x in supersede_ids if int(x) != keep_mid))
+    if not sup_mids:
+        raise ValueError("At least one distinct memory ID to supersede is required.")
+    request = {"keep_id": keep_mid, "supersede_ids": sup_mids}
+    _require_write_authorization(
+        authorization, "resolve_memory_conflict", request, resource_id=keep_mid
+    )
+    from memory.v2.schema_v3 import utc_now_iso
+
+    connection = _connect_db()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        replay, prior_count = _prior_receipt(connection, authorization, "resolve_memory_conflict")
+        if replay:
+            connection.commit()
+            return {"keep_id": keep_mid, "superseded": list(sup_mids), "links": [], "replayed": True}
+
+        cursor = connection.cursor()
+        has_updated_at = "updated_at" in _table_columns(connection, "memories")
+        has_links = _table_exists(connection, "memory_links")
+        now_iso = utc_now_iso()
+
+        keep_snap = _fetch_memory_snapshot(cursor, keep_mid)
+        if keep_snap is None:
+            raise LookupError(f"Memory to keep does not exist: {keep_mid}")
+        keep_status = (decrypt_value(keep_snap["status"]) or "current").strip().casefold()
+        if keep_status in _RESTORABLE_STATUSES:
+            raise RuntimeError(f"Memory to keep ({keep_mid}) is not active (status={keep_status}).")
+
+        sup_snaps = []
+        for sid in sup_mids:
+            snap = _fetch_memory_snapshot(cursor, sid)
+            if snap is None:
+                raise LookupError(f"Conflicting memory does not exist: {sid}")
+            st = (decrypt_value(snap["status"]) or "current").strip().casefold()
+            if st in _RESTORABLE_STATUSES:
+                raise RuntimeError(f"Conflicting memory ({sid}) is already non-active (status={st}).")
+            sup_snaps.append((sid, snap))
+
+        links_created = []
+        for sid, old_snap in sup_snaps:
+            new_snap = dict(old_snap, status=encrypt_value("superseded"))
+            _append_memory_history(cursor, sid, old_snap, new_snap, authorization.request_id)
+            if has_updated_at:
+                cursor.execute(
+                    "UPDATE memories SET status = ?, updated_at = ? WHERE id = ?",
+                    (new_snap["status"], now_iso, sid),
+                )
+            else:
+                cursor.execute(
+                    "UPDATE memories SET status = ? WHERE id = ?",
+                    (new_snap["status"], sid),
+                )
+            if has_links:
+                prov_enc = encrypt_value(json.dumps(
+                    {"resolution": "user_selected", "request_id": authorization.request_id},
+                    ensure_ascii=False, sort_keys=True,
+                ))
+                cursor.execute(
+                    """
+                    INSERT OR IGNORE INTO memory_links
+                        (source_type, source_id, target_type, target_id, relation_type,
+                         provenance, confidence, created_at, status, request_id)
+                    VALUES ('memory', ?, 'memory', ?, 'supersedes', ?, 1.0, ?, 'active', ?)
+                    """,
+                    (str(keep_mid), str(sid), prov_enc, now_iso, authorization.request_id),
+                )
+                if cursor.lastrowid:
+                    links_created.append(cursor.lastrowid)
+
+        _record_receipt(connection, authorization, "resolve_memory_conflict", len(sup_mids))
+        _commit_authorized_write(connection, authorization, "resolve_memory_conflict", keep_mid)
+        return {
+            "keep_id": keep_mid,
+            "superseded": list(sup_mids),
+            "links": links_created,
+            "replayed": False,
+        }
     except Exception:
         connection.rollback()
         raise

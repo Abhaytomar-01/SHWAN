@@ -264,6 +264,26 @@ def soft_delete_memory(memory_id, *, authorization):
         raise
 
 
+def restore_memory(memory_id, *, authorization):
+    _require_grant(authorization, "restore_memory")
+    try:
+        return database.restore_memory(memory_id, authorization=authorization)
+    except Exception:
+        _failed(authorization, "restore_memory")
+        raise
+
+
+def resolve_memory_conflict(keep_id, supersede_ids, *, authorization):
+    _require_grant(authorization, "resolve_memory_conflict")
+    try:
+        return database.resolve_memory_conflict(
+            keep_id, supersede_ids, authorization=authorization
+        )
+    except Exception:
+        _failed(authorization, "resolve_memory_conflict")
+        raise
+
+
 def get_projects(*, status=None):
     return database.get_projects(status=status)
 

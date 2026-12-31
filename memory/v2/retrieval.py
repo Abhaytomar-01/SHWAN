@@ -113,6 +113,7 @@ class UnifiedRetrievalResult:
     resolved_project_ids: tuple[str, ...] = ()
     conflict_detected: bool = False
     conflicting_attributes: tuple[str, ...] = ()
+    conflict_options: tuple[dict[str, Any], ...] = ()
 
 
 def _parse_iso(value: str | None) -> datetime | None:
@@ -498,11 +499,27 @@ def retrieve_unified(
 
     conflicted_indices: set[int] = set()
     conflicting_attrs: list[str] = []
+    conflict_options: list[dict[str, Any]] = []
+    seen_option_ids: set[str] = set()
     for (_, attr_name), val_map in attr_values.items():
         if len(val_map) > 1:
             conflicting_attrs.append(attr_name)
             for idxs in val_map.values():
                 conflicted_indices.update(idxs)
+                for idx in idxs:
+                    hit = hits[idx]
+                    if hit.item_id in seen_option_ids:
+                        continue
+                    seen_option_ids.add(hit.item_id)
+                    rec = mem_by_id.get(hit.item_id) or {}
+                    conflict_options.append({
+                        "id": int(hit.item_id) if hit.item_id.isdigit() else hit.item_id,
+                        "attribute": attr_name,
+                        "value": str(rec.get("value") or ""),
+                        "project_id": hit.project_id,
+                        "source": str(rec.get("source") or "unknown"),
+                        "created_at": str(rec.get("created_at") or ""),
+                    })
 
     if conflicted_indices:
         filtered_hits = [h for i, h in enumerate(hits) if i not in conflicted_indices]
@@ -515,4 +532,5 @@ def retrieve_unified(
         resolved_project_ids=resolution.project_ids,
         conflict_detected=bool(conflicting_attrs),
         conflicting_attributes=tuple(sorted(set(conflicting_attrs))),
+        conflict_options=tuple(conflict_options),
     )
