@@ -30,6 +30,9 @@ def _attribute_hint(query: str) -> str:
     for attribute, aliases in ATTRIBUTE_ALIASES.items():
         if any(re.search(rf"\b{re.escape(alias)}\b", q) for alias in aliases):
             return attribute
+    fav_match = re.search(r"\b(?:favourite|favorite)\s+([a-z]+)\b", q)
+    if fav_match:
+        return f"favourite {fav_match.group(1)}"
     return ""
 
 def _coerce(record) -> MemoryFact:
@@ -494,6 +497,10 @@ def retrieve_unified(
         if not norm_attr or not norm_val:
             continue
         if norm_attr == "name" or norm_attr.startswith("favourite "):
+            # When the query explicitly targets a specific attribute (e.g. "favourite food"),
+            # do not pull in unrelated conflicting attributes (e.g. "favourite drink").
+            if hint and (hint == "name" or hint.startswith("favourite ")) and norm_attr != hint:
+                continue
             key = (hit.project_id, norm_attr)
             attr_values.setdefault(key, {}).setdefault(norm_val, []).append(idx)
 
@@ -519,6 +526,7 @@ def retrieve_unified(
                         "project_id": hit.project_id,
                         "source": str(rec.get("source") or "unknown"),
                         "created_at": str(rec.get("created_at") or ""),
+                        "updated_at": str(rec.get("updated_at") or rec.get("created_at") or ""),
                     })
 
     if conflicted_indices:

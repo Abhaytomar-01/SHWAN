@@ -303,12 +303,15 @@ class MemoryV2AcceptanceTests(unittest.TestCase):
         self.assertIn("<id>: <corrected text>", r1)
         self.assertEqual(msgs[-1]["pending_memory_action"], "correct")
 
-        # Turn 2: user provides correction -> requires strong typed CONFIRM!
+        # Turn 2: denial clears pending state and changes nothing.
         with patch.object(confirm, "ask", return_value=True), patch("builtins.input", return_value="no"):
             r_cancel = app.handle_memory_lifecycle(f"{mid}: My favourite language is Rust.", messages=msgs)
         self.assertIn("cancelled", r_cancel.casefold())
+        self.assertIsNone(msgs[-1].get("pending_memory_action"))
         self.assertEqual(memory_service.get_structured_memories()[0]["content"], "My favourite language is Java.")
 
+        # Re-initiate correction cleanly, then confirm with strong typed CONFIRM.
+        app.handle_memory_lifecycle("That information is incorrect.", messages=msgs)
         with patch.object(confirm, "ask", None), patch("builtins.input", return_value="CONFIRM"):
             r_ok = app.handle_memory_lifecycle(f"{mid}: My favourite language is Rust.", messages=msgs)
         self.assertIn(f"Updated memory {mid}", r_ok)

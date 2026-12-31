@@ -870,13 +870,16 @@ def convert_first_person_to_second_person(content):
     return text
 
 
-def generate_local_memory_answer(question):
+def generate_local_memory_answer(question, *, semantic_memories=None, allowed_records=None):
 
-    memories = retrieve_relevant_memories(
-        question,
-        limit=12,
-        threshold=SIMILARITY_THRESHOLD
-    )
+    if semantic_memories is None:
+        memories = retrieve_relevant_memories(
+            question,
+            limit=12,
+            threshold=SIMILARITY_THRESHOLD
+        )
+    else:
+        memories = list(semantic_memories)
 
     if not memories:
 
@@ -885,9 +888,10 @@ def generate_local_memory_answer(question):
             "answer": None
         }
 
+    base_records = current_records() if allowed_records is None else allowed_records
     allowed_ids = {
         record["id"]
-        for record in _filter_project_records(question, current_records())
+        for record in _filter_project_records(question, base_records)
         if str(record.get("sensitivity") or "normal").casefold() not in ("sensitive", "restricted")
     }
 
@@ -1023,19 +1027,23 @@ def _filter_project_records(question, records):
     return [r for r in records if not _is_project_record(r)]
 
 
-def get_unified_context_memories(question, limit=5, *, active_project_id=None):
-    """Unified Memory 2.0 retrieval over semantic facts, episodes, and projects.
+def _unified_memory_turn(question, limit=5, *, active_project_id=None, semantic_limit=12):
+    """Single authoritative Memory 2.0 retrieval pass per conversational turn.
 
-    Always runs with ``sensitive_access_authorization=None`` so sensitive and
-    restricted records can never enter ordinary conversational LLM prompts.
-    Returns ``(context_lines, UnifiedRetrievalResult)``.
+    Returns ``(context_lines, UnifiedRetrievalResult, allowed_records, semantic_items)``.
+    Never falls back to independent legacy retrieval on error.
     """
     from memory.v2.retrieval import UnifiedRetrievalResult
 
     if not needs_personal_context(question):
-        return [], UnifiedRetrievalResult()
+        return [], UnifiedRetrievalResult(), [], []
 
-    records = current_records()
+    try:
+        records = current_records()
+    except Exception as error:
+        print(f"[Memory lookup failed: {type(error).__name__}]")
+        return [], UnifiedRetrievalResult(), [], []
+
     allowed_ids = {r.get("id") for r in records if r.get("id") is not None}
     try:
         episodes = get_episodes()
@@ -1050,13 +1058,15 @@ def get_unified_context_memories(question, limit=5, *, active_project_id=None):
     except Exception:
         links = []
 
+    semantic_items = []
     semantic_scores = {}
     try:
-        for memory in retrieve_relevant_memories(question, limit=limit):
+        for memory in retrieve_relevant_memories(question, limit=max(limit, semantic_limit)):
             if (
                 memory.get("category") in RECALL_CATEGORIES
                 and memory.get("id") in allowed_ids
             ):
+                semantic_items.append(memory)
                 sim = memory.get("similarity")
                 if isinstance(sim, (int, float)) and not isinstance(sim, bool):
                     semantic_scores[("memory", str(memory["id"]))] = float(sim)
@@ -1078,12 +1088,25 @@ def get_unified_context_memories(question, limit=5, *, active_project_id=None):
         )
     except Exception as error:
         print(f"[Memory lookup failed: {type(error).__name__}]")
-        return [], UnifiedRetrievalResult()
+        return [], UnifiedRetrievalResult(), [], []
 
-    if unified.clarification_needed:
-        return [], unified
+    if unified.clarification_needed or unified.conflict_detected:
+        return [], unified, [], []
 
     lines = list(dict.fromkeys(hit.content for hit in unified.hits if hit.content))[:limit]
+    return lines, unified, records, semantic_items
+
+
+def get_unified_context_memories(question, limit=5, *, active_project_id=None):
+    """Unified Memory 2.0 retrieval over semantic facts, episodes, and projects.
+
+    Always runs with ``sensitive_access_authorization=None`` so sensitive and
+    restricted records can never enter ordinary conversational LLM prompts.
+    Returns ``(context_lines, UnifiedRetrievalResult)``.
+    """
+    lines, unified, _, _ = _unified_memory_turn(
+        question, limit=limit, active_project_id=active_project_id
+    )
     return lines, unified
 
 
@@ -1094,6 +1117,25 @@ def get_context_memories(question, limit=5):
 
 
 _DEFAULT_GET_CONTEXT_MEMORIES = get_context_memories
+_DEFAULT_GET_UNIFIED_CONTEXT_MEMORIES = get_unified_context_memories
+_DEFAULT_GENERATE_LOCAL_MEMORY_ANSWER = generate_local_memory_answer
+
+CONFLICT_TTL_SECONDS = 300.0
+
+
+def _clear_pending_memory_action(messages, *, action=None):
+    """Clear pending memory action state (and associated conflict data)."""
+    if not messages:
+        return
+    for entry in reversed(messages):
+        if not isinstance(entry, dict):
+            continue
+        cur_action = entry.get("pending_memory_action")
+        if cur_action is None and "pending_conflict" not in entry:
+            continue
+        if action is None or cur_action == action:
+            entry.pop("pending_conflict", None)
+            entry.pop("pending_memory_action", None)
 
 
 def offer_task_episode_approval(proposal, *, source="typed"):
@@ -1154,32 +1196,84 @@ def handle_memory_lifecycle(message, *, messages=None):
 
     # Handle multi-turn pending conflict resolution (both text and voice).
     if messages and messages[-1].get("pending_memory_action") == "resolve_conflict":
-        pending_conflict = messages[-1].get("pending_conflict") or {}
-        options = pending_conflict.get("options") or []
-        valid_ids = [int(o["id"]) for o in options if str(o.get("id", "")).isdigit()]
+        pending_conflict = messages[-1].get("pending_conflict")
+        if not isinstance(pending_conflict, dict):
+            _clear_pending_memory_action(messages, action="resolve_conflict")
+            return "That conflict state was invalid and has been cleared. Please ask again."
+        raw_options = pending_conflict.get("options")
+        if not isinstance(raw_options, list):
+            _clear_pending_memory_action(messages, action="resolve_conflict")
+            return "That conflict state was invalid and has been cleared. Please ask again."
+        options = [o for o in raw_options if isinstance(o, dict) and str(o.get("id", "")).isdigit()]
+        valid_ids = list(dict.fromkeys(int(o["id"]) for o in options))
+        if len(valid_ids) < 2:
+            _clear_pending_memory_action(messages, action="resolve_conflict")
+            return "That conflict state was incomplete and has been cleared. Please ask again."
+        expires_at = pending_conflict.get("expires_at")
+        if expires_at is not None:
+            try:
+                if time.monotonic() >= float(expires_at):
+                    _clear_pending_memory_action(messages, action="resolve_conflict")
+                    return "That conflict resolution request expired. Please ask again."
+            except (TypeError, ValueError):
+                _clear_pending_memory_action(messages, action="resolve_conflict")
+                return "That conflict state was invalid and has been cleared. Please ask again."
         if re.fullmatch(r"\s*(?:cancel|never mind|stop|no)\s*[.!]?\s*", message or "", re.I):
+            _clear_pending_memory_action(messages, action="resolve_conflict")
             return "Conflict resolution cancelled. Both memories remain unchanged."
         m_keep = re.fullmatch(r"\s*(?:keep|choose|use|pick|memory)?\s*(\d+)\s*[.!]?\s*", message or "", re.I)
-        if m_keep and valid_ids:
+        if m_keep:
             chosen = int(m_keep.group(1))
             if chosen not in valid_ids:
                 return f"Memory {chosen} is not one of the conflicting options ({', '.join(str(i) for i in valid_ids)})."
+            # Re-verify that all conflicting records are still current, non-sensitive,
+            # and unmodified (stale-state check before authorization/mutation).
+            try:
+                live_by_id = {
+                    r["id"]: r for r in get_structured_memories()
+                    if _is_non_sensitive_record(r)
+                }
+            except Exception as error:
+                _clear_pending_memory_action(messages, action="resolve_conflict")
+                print(f"[Conflict verification failed: {type(error).__name__}]")
+                return "Could not verify the conflict state safely. Nothing was changed."
+            for opt in options:
+                oid = int(opt["id"])
+                live = live_by_id.get(oid)
+                if live is None or not is_current(live):
+                    _clear_pending_memory_action(messages, action="resolve_conflict")
+                    return "That conflict is no longer current (already resolved or removed). Please ask again."
+                expected_ver = opt.get("updated_at")
+                live_ver = str(live.get("updated_at") or live.get("created_at") or "")
+                if expected_ver and live_ver and live_ver != str(expected_ver):
+                    _clear_pending_memory_action(messages, action="resolve_conflict")
+                    return "That conflict is stale because one of the memories changed. Please ask again."
+
             sup_ids = tuple(i for i in valid_ids if i != chosen)
             req = {"keep_id": chosen, "supersede_ids": sup_ids}
-            grant = authorize_user_write(
-                "resolve_memory_conflict",
-                req,
-                f"Keep memory [{chosen}] and mark {', '.join(str(i) for i in sup_ids)} as superseded?",
-                spoken_prompt=f"Should I keep memory {chosen} and mark the conflicting one as superseded?",
-                resource_id=chosen,
-            )
+            try:
+                grant = authorize_user_write(
+                    "resolve_memory_conflict",
+                    req,
+                    f"Keep memory [{chosen}] and mark {', '.join(str(i) for i in sup_ids)} as superseded?",
+                    spoken_prompt=f"Should I keep memory {chosen} and mark the conflicting one as superseded?",
+                    resource_id=chosen,
+                )
+            except Exception as error:
+                _clear_pending_memory_action(messages, action="resolve_conflict")
+                print(f"[Conflict authorization failed: {type(error).__name__}]")
+                return "Could not authorize conflict resolution safely. Nothing was changed."
             if grant is None:
+                _clear_pending_memory_action(messages, action="resolve_conflict")
                 return "Conflict resolution cancelled. Nothing was changed."
             try:
                 resolve_memory_conflict(chosen, sup_ids, authorization=grant)
             except Exception as error:
+                _clear_pending_memory_action(messages, action="resolve_conflict")
                 print(f"[Conflict resolution failed: {type(error).__name__}]")
                 return "Could not resolve the conflict safely. Nothing was changed."
+            # Clear pending state ONLY AFTER confirmed database commit.
+            _clear_pending_memory_action(messages, action="resolve_conflict")
             return f"Resolved conflict: kept memory {chosen} and superseded {', '.join(str(i) for i in sup_ids)}."
 
     # Handle multi-turn pending memory correction confirmation/application.
@@ -1190,6 +1284,7 @@ def handle_memory_lifecycle(message, *, messages=None):
             new_text = match.group(2).strip()
             existing = next((r for r in get_structured_memories() if r["id"] == mid and _is_non_sensitive_record(r)), None)
             if existing is None:
+                _clear_pending_memory_action(messages, action="correct")
                 return f"I couldn't find an active non-sensitive memory with ID {mid}."
             emb = None
             try:
@@ -1213,14 +1308,22 @@ def handle_memory_lifecycle(message, *, messages=None):
                 strong=True,
             )
             if grant is None:
+                _clear_pending_memory_action(messages, action="correct")
                 return "Correction cancelled. Nothing was changed."
-            update_memory_with_history(
-                mid, existing["category"], new_text, emb or [],
-                existing.get("memory_type"), existing.get("subject"), "current",
-                authorization=grant,
-            )
+            try:
+                update_memory_with_history(
+                    mid, existing["category"], new_text, emb or [],
+                    existing.get("memory_type"), existing.get("subject"), "current",
+                    authorization=grant,
+                )
+            except Exception as error:
+                _clear_pending_memory_action(messages, action="correct")
+                print(f"[Correction failed: {type(error).__name__}]")
+                return "Could not apply the correction safely. Nothing was changed."
+            _clear_pending_memory_action(messages, action="correct")
             return f"Updated memory {mid}. Its previous version is preserved in history."
         if re.fullmatch(r"\s*(?:cancel|never mind|stop|no)\s*[.!]?\s*", message or "", re.I):
+            _clear_pending_memory_action(messages, action="correct")
             return "Correction cancelled."
 
     intent = classify_lifecycle_intent(message)
@@ -1554,11 +1657,16 @@ def capture_memories(message, *, client=None, allow_standalone_client=True):
     return saved
 
 
-def answer_from_facts(question):
-    """Return a reply built from stored attributes, or None."""
+def answer_from_facts(question, *, records=None):
+    """Return a reply built from stored attributes, or None.
+
+    When called from ``_handle_message()``, ``records`` comes strictly from the
+    single authoritative unified retrieval pass (no redundant DB query).
+    """
 
     try:
-        matches = recall(question, current_records())
+        source_records = current_records() if records is None else records
+        matches = recall(question, source_records)
     except Exception as error:
         print(f"[Memory lookup failed: {type(error).__name__}]")
         return None
@@ -1588,6 +1696,9 @@ def answer_from_facts(question):
     facts = "; ".join(f"{r['attribute']}: {r['value']}" for r in matches)
 
     return f"Here is what you told me. {facts}."
+
+
+_DEFAULT_ANSWER_FROM_FACTS = answer_from_facts
 
 
 # =====================================
@@ -2279,8 +2390,10 @@ def _handle_message(core, messages, user_input, *, reply_language=None, source="
     # ------------------------------------------------------------------
     # Relationship questions and declarations
     # ------------------------------------------------------------------
-    if re.match(r"\s*(?:who (?:is|was)|what(?:'s| is) (?:my|the name of my))\b",
-                user_input.replace("'", "'"), re.I):
+    if re.search(
+        r"\b(?:girlfriend|boyfriend|partner|wife|husband|who (?:is|was))\b",
+        user_input.replace("’", "'"), re.I,
+    ):
         try:
             relationship_reply = relationship_answer(user_input, current_records())
             if relationship_reply is not None:
@@ -2460,16 +2573,26 @@ def _handle_message(core, messages, user_input, *, reply_language=None, source="
         return None
 
     # ------------------------------------------------------------------
-    # Authoritative Unified Memory 2.0 context retrieval (single pass)
+    # Authoritative Unified Memory 2.0 context retrieval (SINGLE pass)
     # ------------------------------------------------------------------
     _unified_prefetched = None
+    _prefetched_records = None
+    _prefetched_semantic = None
     if (
         needs_personal_context(user_input)
         and get_context_memories is _DEFAULT_GET_CONTEXT_MEMORIES
     ):
-        _unified_prefetched = get_unified_context_memories(user_input)
-        if _unified_prefetched[1].conflict_detected and _unified_prefetched[1].conflict_options:
-            opts = list(_unified_prefetched[1].conflict_options)
+        if get_unified_context_memories is not _DEFAULT_GET_UNIFIED_CONTEXT_MEMORIES:
+            _u_lines, _u_res = get_unified_context_memories(user_input)
+            _unified_prefetched = (_u_lines, _u_res)
+            _prefetched_records = []
+            _prefetched_semantic = []
+        else:
+            _u_lines, _u_res, _prefetched_records, _prefetched_semantic = _unified_memory_turn(user_input)
+            _unified_prefetched = (_u_lines, _u_res)
+        if _u_res.conflict_detected and _u_res.conflict_options:
+            _clear_pending_memory_action(messages, action="resolve_conflict")
+            opts = list(_u_res.conflict_options)
             desc = "; ".join(
                 f"[{o['id']}] {o['attribute']}: {o['value']} ({o['source']}, {o['created_at']})"
                 for o in opts
@@ -2478,19 +2601,22 @@ def _handle_message(core, messages, user_input, *, reply_language=None, source="
                 f"I found conflicting saved facts: {desc}. "
                 "Which memory ID should I keep? Reply 'keep <id>' or 'cancel'."
             )
+            now_mono = time.monotonic()
             messages.append({"role": "user", "content": user_input})
             messages.append({
                 "role": "assistant",
                 "content": clarify,
                 "pending_memory_action": "resolve_conflict",
                 "pending_conflict": {
-                    "attributes": list(_unified_prefetched[1].conflicting_attributes),
+                    "attributes": list(_u_res.conflicting_attributes),
                     "options": opts,
+                    "created_at": now_mono,
+                    "expires_at": now_mono + CONFLICT_TTL_SECONDS,
                 },
             })
             return clarify
-        if _unified_prefetched[1].clarification_needed:
-            names = ", ".join(_unified_prefetched[1].ambiguous_projects)
+        if _u_res.clarification_needed:
+            names = ", ".join(_u_res.ambiguous_projects)
             clarify = f"I found multiple matching projects ({names}). Which one do you mean?"
             messages.append({"role": "user", "content": user_input})
             messages.append({
@@ -2501,9 +2627,14 @@ def _handle_message(core, messages, user_input, *, reply_language=None, source="
             return clarify
 
     # ------------------------------------------------------------------
-    # Structured memory exact recall — record to history
+    # Structured memory exact recall (reuses unified pass — no second DB read)
     # ------------------------------------------------------------------
-    reply = answer_from_facts(user_input)
+    if answer_from_facts is not _DEFAULT_ANSWER_FROM_FACTS:
+        reply = answer_from_facts(user_input)
+    elif _prefetched_records is not None:
+        reply = answer_from_facts(user_input, records=_prefetched_records)
+    else:
+        reply = answer_from_facts(user_input)
     if reply:
         return _record(reply)
 
@@ -2529,11 +2660,20 @@ def _handle_message(core, messages, user_input, *, reply_language=None, source="
         return None
 
     # ------------------------------------------------------------------
-    # Personal memory lookup — always record to history
+    # Personal memory lookup (reuses unified pass — no second DB/embedding read)
     # ------------------------------------------------------------------
     if is_personal_memory_question(user_input):
         try:
-            memory_result = generate_local_memory_answer(user_input)
+            if generate_local_memory_answer is not _DEFAULT_GENERATE_LOCAL_MEMORY_ANSWER:
+                memory_result = generate_local_memory_answer(user_input)
+            elif _prefetched_semantic is not None:
+                memory_result = generate_local_memory_answer(
+                    user_input,
+                    semantic_memories=_prefetched_semantic,
+                    allowed_records=_prefetched_records,
+                )
+            else:
+                memory_result = generate_local_memory_answer(user_input)
         except Exception as error:
             print(f"[Memory lookup failed: {type(error).__name__}]")
             memory_result = {"status": "not_found"}

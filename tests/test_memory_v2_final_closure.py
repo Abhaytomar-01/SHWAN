@@ -121,15 +121,25 @@ class MemoryV2FinalClosureTests(unittest.TestCase):
 
         # Out-of-scope ID rejected.
         self.assertIn("not one of the conflicting", app.handle_memory_lifecycle("keep 999", messages=messages))
-        # Voice denial leaves both records unchanged.
+        # Voice denial clears pending state and leaves both records unchanged.
         with patch.object(confirm, "ask", return_value=False):
             denied = app.handle_memory_lifecycle(f"keep {m2}", messages=messages)
         self.assertIn("cancelled", denied.casefold())
-        # Cancel leaves both unchanged.
-        self.assertIn("cancelled", app.handle_memory_lifecycle("cancel", messages=messages).casefold())
+        self.assertIsNone(messages[-1].get("pending_memory_action"))
+        self.assertNotIn("pending_conflict", messages[-1])
         self.assertEqual(len(app.current_records()), 2)
 
-        # Valid voice approval resolves atomically, preserving history + supersedes link.
+        # Re-ask conflict to get a fresh pending prompt, then cancel explicitly.
+        with patch.object(app, "retrieve_relevant_memories", return_value=[]):
+            app._handle_message(core, messages, "What is my favourite game?", source="voice")
+        self.assertEqual(messages[-1]["pending_memory_action"], "resolve_conflict")
+        self.assertIn("cancelled", app.handle_memory_lifecycle("cancel", messages=messages).casefold())
+        self.assertIsNone(messages[-1].get("pending_memory_action"))
+        self.assertEqual(len(app.current_records()), 2)
+
+        # Re-ask again and approve via voice to resolve atomically, preserving history + supersedes link.
+        with patch.object(app, "retrieve_relevant_memories", return_value=[]):
+            app._handle_message(core, messages, "What is my favourite game?", source="voice")
         with patch.object(confirm, "ask", return_value=True):
             ok = app.handle_memory_lifecycle(f"keep {m2}", messages=messages)
         self.assertIn(f"kept memory {m2}", ok)
